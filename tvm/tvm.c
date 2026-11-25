@@ -37,6 +37,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <locale.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -18488,6 +18489,15 @@ FUNCTION_DEFINE3(int, sigtimedwait, const sigset_t *, set, siginfo_t *, info, co
     if (info)
         *info = local_info;
     return s;
+}
+
+// HACK: setlocale SHOULD be per-task, but we can't be arsed for now. So we defer signals instead.
+// setlocale() takes a lock in libc which causes signals while locking to deadlock on next nextlocale() if task is killed for example.
+FUNCTION_DEFINE2(char *, setlocale, int, category, const char *, locale) {
+    tvm_sig_enter();
+    char *ret = setlocale(category, locale);
+    tvm_sig_leave();
+    return ret;
 }
 
 FUNCTION_DEFINE1(char *, getenv, const char *, name) {
