@@ -3,7 +3,9 @@ add_library(tvm_static STATIC
     rmem.c
     ulinker.c
     tvm.c
+    printf.c
 )
+set_source_files_properties(printf.c PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)
 set_target_properties(tvm_static PROPERTIES OUTPUT_NAME tvm)
 target_include_directories(tvm_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(tvm_static PRIVATE -g -fPIC)
