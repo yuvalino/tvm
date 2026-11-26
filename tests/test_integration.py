@@ -16,7 +16,7 @@ PASSWORD = "alpine"
 TIMEOUT_SECONDS = 30
 PLATFORM = "macos-arm64" if os.uname().sysname == "Darwin" else "linux-x64"
 TVM_BIN = f"./output/{PLATFORM}/bin/tvm"
-TVM_NOEMU_DEFAULT = "/tvm/bin/dropbear:/tvm/bin/bash:/tvm/bin/sh:/tvm/bin/toybox:/tvm/bin/vim:/tvm/bin/sftp-server:/tvm/bin/curl:/tvm/bin/less:/tvm/bin/nano:/tvm/bin/sqlite3:/tvm/bin/git:/tvm/libexec/git-core/git-remote-http:/tvm/libexec/git-core/git-http-fetch"
+TVM_NOEMU_DEFAULT = "/tvm/bin/dropbear:/tvm/bin/bash:/tvm/bin/sh:/tvm/bin/toybox:/tvm/bin/vim:/tvm/bin/sftp-server:/tvm/bin/startd:/tvm/bin/curl:/tvm/bin/less:/tvm/bin/nano:/tvm/bin/sqlite3:/tvm/bin/git:/tvm/libexec/git-core/git-remote-http:/tvm/libexec/git-core/git-http-fetch"
 # where build.py -t flutter leaves the built app
 FLUTTER_APP = "./flutter/build/macos/Build/Products/Release/tvm.app"
 IOS_APP = "./output/ios-arm64/bin/tvm.ipa"
@@ -2614,3 +2614,177 @@ def test_shell_survives_child_crash(sshi: spawn):
     sshi.sendline("echo still_ok")
     sshi.expect("still_ok")
     sshi.expect(r"\$ ")
+
+
+# ── startd ──────────────────────────────────────────────────────
+# startd (tvm/startd.c), an init controlled over its stdin. Here tvm runs it
+# as the CLI's init task on one end of a socketpair; the test holds the
+# other.
+
+class Startd:
+    def __init__(self, proc: subprocess.Popen, sock: socket.socket):
+        self.proc = proc
+        self.sock = sock
+        self._f = sock.makefile("rw", encoding="utf-8", newline="\n")
+
+    def request(self, line: str, timeout: float = TIMEOUT_SECONDS) -> tuple[int, str]:
+        """One request, one reply: (retcode, text)."""
+        self.sock.settimeout(timeout)
+        self._f.write(line + "\n")
+        self._f.flush()
+        reply = self._f.readline()
+        assert reply.endswith("\n"), f"no reply to {line!r} (startd gone?): {reply!r}"
+        code, _, text = reply[:-1].partition(" ")
+        return int(code), text
+
+    def log(self) -> str:
+        self.proc._logfile.seek(0)
+        return self.proc._logfile.read()
+
+
+@pytest.fixture
+def startd(request, backend) -> Iterator[Startd]:
+    if backend != "tvm":
+        pytest.skip("startd runs as the CLI's init task here")
+    ours, theirs = socket.socketpair()
+    logpath = tempfile.mktemp(prefix="tvm_startd_", suffix=".log")
+    logfile = open(logpath, "w+")
+    env = dict(os.environ)
+    env.setdefault("TVM_NOEMU", TVM_NOEMU_DEFAULT)
+    env.setdefault("PLATFORM", PLATFORM)
+    proc = subprocess.Popen([TVM_BIN, "/tvm/bin/startd"], stdin=theirs,
+                            stdout=logfile, stderr=subprocess.STDOUT, env=env)
+    theirs.close()
+    proc._logfile = logfile
+    s = Startd(proc, ours)
+    try:
+        yield s
+    finally:
+        ours.close()
+        proc.kill()
+        proc.wait()
+        logfile.seek(0)
+        log = logfile.read()
+        logfile.close()
+        if _test_failed(request):
+            print(f"--- startd log (kept at {logpath}) ---")
+            print(log)
+        else:
+            os.unlink(logpath)
+
+
+def _errno(name: str) -> int:
+    import errno
+    return getattr(errno, name)
+
+
+def test_startd_requests(startd: Startd):
+    """Every request's replies: 0 and the result, or the errno number."""
+    r = startd.request
+    assert r("svc-status sl") == (_errno("ENOENT"), "no such service")
+    assert r("svc-start sl") == (_errno("ENOENT"), "no such service")
+    assert r("svc-stop sl") == (_errno("ENOENT"), "no such service")
+    assert r("svc-add sl /tvm/bin/sleep") == (0, "")
+    assert r("svc-add sl /tvm/bin/sleep")[0] == _errno("EEXIST")
+    assert r("svc-status sl") == (0, "stopped")
+    assert r("svc-stop sl")[0] == _errno("ESRCH")
+
+    code, pid = r("svc-start sl 100")
+    assert code == 0 and int(pid) > 0
+    assert r("svc-start sl 100") == (_errno("EALREADY"), f"running {pid}")
+    assert r("svc-status sl") == (0, f"running {pid}")
+    assert r("svc-stop sl") == (0, f"signal {signal.SIGTERM.value}")
+    assert r("svc-status sl") == (0, f"stopped signal {signal.SIGTERM.value}")
+    assert r("svc-stop sl")[0] == _errno("ESRCH")
+    # the log names the service, not its path
+    assert f"sl (pid {pid}) signal {signal.SIGTERM.value}" in startd.log()
+    assert f"/tvm/bin/sleep (pid {pid})" not in startd.log()
+
+    assert r("svc-add bad /nonexistent") == (0, "")
+    assert r("svc-start bad")[0] == _errno("ENOENT")
+    assert r("svc-status bad") == (0, "stopped")
+
+    for bad in ("bogus", "svc-add", "svc-add a", "svc-add a b c", "svc-start",
+                "svc-stop", "svc-stop sl x", "svc-stop sl -1", "svc-status",
+                "svc-restart", "svc-restart sl", "svc-start sl bad\\q", ""):
+        assert r(bad)[0] == _errno("EINVAL"), bad
+
+
+def test_startd_args(startd: Startd):
+    """svc-start's arguments, with the escapes undone, follow the service's
+    path as argv (sh -c makes the first one $0); its output is startd's.
+    argv[0] is the path: the toybox services (sleep) dispatch on it."""
+    assert startd.request("svc-add sh /tvm/bin/sh") == (0, "")
+    code, _ = startd.request(r'svc-start sh -c echo\s"[$0]\s[$1]"\s>&2 one\stwo b\\s\nc')
+    assert code == 0
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and "exit 0" not in startd.request("svc-status sh")[1]:
+        time.sleep(0.1)
+    assert startd.request("svc-status sh") == (0, "stopped exit 0")
+    assert "[one two] [b\\s\nc]" in startd.log()
+
+
+def test_startd_exited_service(startd: Startd):
+    """A service that exits by itself is reaped and reported stopped, and
+    can be started again."""
+    assert startd.request("svc-add sh /tvm/bin/sh") == (0, "")
+    assert startd.request("svc-start sh -c exit\\s7")[0] == 0
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not startd.request("svc-status sh")[1].startswith("stopped"):
+        time.sleep(0.1)
+    assert startd.request("svc-status sh") == (0, "stopped exit 7")
+    assert startd.request("svc-start sh -c exit\\s3")[0] == 0
+
+
+def test_startd_stop_waits_for_reap(startd: Startd):
+    """svc-stop replies once the service has exited and been reaped, here
+    after its SIGTERM trap's half-second cleanup."""
+    assert startd.request("svc-add sh /tvm/bin/sh") == (0, "")
+    script = "trap 'sleep 0.5; exit 3' TERM; echo up >&2; while :; do sleep 0.1; done"
+    assert startd.request("svc-start sh -c " + script.replace(" ", "\\s"))[0] == 0
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and "up" not in startd.log():
+        time.sleep(0.1)
+    t = time.monotonic()
+    assert startd.request("svc-stop sh") == (0, "exit 3")
+    assert time.monotonic() - t >= 0.5
+    assert startd.request("svc-status sh") == (0, "stopped exit 3")
+
+
+def test_startd_survives_eof(startd: Startd):
+    """The channel's EOF does not end startd (its exit would end the VM),
+    nor its services."""
+    assert startd.request("svc-add sl /tvm/bin/sleep") == (0, "")
+    assert startd.request("svc-start sl 100")[0] == 0
+    startd.sock.shutdown(socket.SHUT_WR)
+    time.sleep(2)
+    assert startd.proc.poll() is None
+    assert "channel closed" in startd.log()
+
+
+def _ssh_echo(port: int, user: str) -> None:
+    with ssh(port, "echo hello", user=user) as p:
+        p.expect("hello")
+        p.expect(EOF)
+        assert 0 == p.wait()
+
+
+def test_startd_dropbear(startd: Startd, ssh_user):
+    """The app's use: dropbear stopped and started again on its port. The
+    port is free as soon as svc-stop replies, and the new dropbear serves."""
+    port = _pick_port()
+    assert startd.request("svc-add dropbear /tvm/bin/dropbear") == (0, "")
+    for _ in range(2):
+        before = startd.log().count("Not backgrounding")
+        assert startd.request(f"svc-start dropbear -R -e -F -E -p {port}")[0] == 0
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and startd.log().count("Not backgrounding") == before:
+            time.sleep(0.1)
+        _ssh_echo(port, ssh_user)
+        assert startd.request("svc-stop dropbear")[0] == 0
+        with socket.socket() as c:
+            with pytest.raises(ConnectionRefusedError):
+                c.connect(("127.0.0.1", port))
+        with socket.socket() as l:  # the port is free
+            l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            l.bind(("", port))

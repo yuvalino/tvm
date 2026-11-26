@@ -64,6 +64,30 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     )
 endif()
 
+# startd — the VM's init, a service starter (startd.c). A program of the VM
+# like the tools: the CLI initrd holds the executable at /tvm/bin/startd, the
+# Flutter apps load it as libstartd.framework through a launcher stub
+# (add_shared_lib / add_launcher, third_party/CMakeLists.txt; their variables
+# are that directory's, so they are set here too).
+add_executable(startd_exe startd.c)
+set_target_properties(startd_exe PROPERTIES
+    OUTPUT_NAME startd
+    POSITION_INDEPENDENT_CODE ON
+    EXCLUDE_FROM_ALL TRUE
+)
+target_compile_options(startd_exe PRIVATE -g -Wall)
+set(LIB_OUT ${CMAKE_ARCHIVE_OUTPUT_DIRECTORY})
+set(BIN_OUT ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+set(SCRIPTS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../scripts)
+set(LAUNCHER_SRC ${SCRIPTS_DIR}/launcher.c)
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(TVM_FRAMEWORK_PLATFORM ios)
+else()
+    set(TVM_FRAMEWORK_PLATFORM macos)
+endif()
+add_shared_lib(startd startd_exe $<TARGET_FILE:startd_exe>)
+add_launcher(startd)
+
 # tests (not for iOS)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     add_executable(test_tvm tests/test_tvm.c)
