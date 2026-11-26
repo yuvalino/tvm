@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show SocketException;
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
@@ -22,6 +23,7 @@ class ShellSession extends ChangeNotifier {
     terminal.onOutput = _send;
     terminal.onResize = _onResize;
     terminal.addListener(_onTerminalChange);
+    WorkerController.instance.serverStarts.addListener(_onServerStart);
   }
 
   static int _lastId = 0;
@@ -89,22 +91,33 @@ class ShellSession extends ChangeNotifier {
   // new connection alone.
   int _generation = 0;
 
+  // The server (dropbear) this session connected to: its start's count
+  // (WorkerController.serverStarts). The app stops dropbear when it goes to
+  // the background and starts it again on its return; a session the
+  // suspension cut (iOS defuncts a suspended app's sockets) is from an
+  // earlier server, and reconnects to the new one by itself.
+  int _serverStart = 0;
+
+  // The shell exited (an exit status or signal), as opposed to the
+  // connection being lost.
+  bool _exited = false;
+
   Future<void> connect() async {
     final worker = WorkerController.instance;
     final generation = ++_generation;
     bool stale() => _disposed || generation != _generation;
     _setState(ShellState.connecting);
     endReason = null;
+    _exited = false;
+    _serverStart = worker.serverStarts.value;
     try {
-      final socket = await SSHSocket.connect(
-        '127.0.0.1',
-        worker.serverPort,
-        timeout: const Duration(seconds: 5),
-      );
+      final socket = await _connectSocket(worker.serverPort, stale);
+      if (socket == null) return;
       if (stale()) {
         socket.destroy();
         return;
       }
+      _serverStart = worker.serverStarts.value;
       // The host key is our own server's, over loopback: nothing to verify.
       final client = SSHClient(
         socket,
@@ -144,6 +157,7 @@ class ShellSession extends ChangeNotifier {
       if (stale()) return;
       final code = session.exitCode;
       final signal = session.exitSignal?.signalName;
+      _exited = code != null || signal != null;
       _end(
         signal != null
             ? 'killed by SIG$signal'
@@ -156,13 +170,56 @@ class ShellSession extends ChangeNotifier {
     }
   }
 
+  // The server may be (re)starting (the app's start, its return from the
+  // background): a refused connection is tried again for a few seconds.
+  Future<SSHSocket?> _connectSocket(int port, bool Function() stale) async {
+    final deadline = DateTime.now().add(const Duration(seconds: 5));
+    for (;;) {
+      try {
+        return await SSHSocket.connect(
+          '127.0.0.1',
+          port,
+          timeout: const Duration(seconds: 5),
+        );
+      } on SocketException {
+        if (stale() || DateTime.now().isAfter(deadline)) rethrow;
+        await Future.delayed(const Duration(milliseconds: 200));
+        if (stale()) return null;
+      }
+    }
+  }
+
+  void _onServerStart() {
+    if (_state == ShellState.ended && !_exited && _fromEarlierServer) {
+      reconnect();
+    }
+  }
+
+  bool get _fromEarlierServer =>
+      _serverStart != WorkerController.instance.serverStarts.value;
+
   /// Closes what is left of the old connection and starts a new one in the
   /// same terminal, under the old output.
   Future<void> reconnect() async {
     _teardown();
+    // A program cut off in the middle (vim, less, Claude Code) never undid
+    // what it set: the new shell would start on its alternate screen, the
+    // old output out of view, with its colors, cursor and keys. Put back
+    // what a shell expects, as the program would on exit; the shell sets
+    // what it wants itself.
+    terminal.write(_resetModes);
     terminal.write('\r\n');
     await connect();
   }
+
+  static const _resetModes = '\x1b[?1049l' // the main screen, its scrollback
+      '\x1b[0m' // no colors or attributes
+      '\x1b[r' // the whole screen scrolls
+      '\x1b[?6l\x1b[?7h\x1b[4l' // origin mode off, autowrap on, no insert
+      '\x1b[?25h' // the cursor shown
+      '\x1b[?1l\x1b>' // normal cursor keys and keypad
+      '\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l' // no mouse reports
+      '\x1b[?1004l\x1b[?2004l'; // no focus reports or bracketed paste
 
   void _onData(String data) {
     data = _filter.filter(data);
@@ -179,6 +236,9 @@ class ShellSession extends ChangeNotifier {
     endReason = reason;
     _teardown();
     _setState(ShellState.ended);
+    // Lost with an earlier server: the new one is up, or the start will
+    // find this tab (_onServerStart).
+    if (!_exited && _fromEarlierServer) reconnect();
   }
 
   // Output from the shell. The terminal answers some of it (device
@@ -371,6 +431,7 @@ class ShellSession extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _teardown();
+    WorkerController.instance.serverStarts.removeListener(_onServerStart);
     terminal.removeListener(_onTerminalChange);
     viewFocus.dispose();
     scroll.dispose();

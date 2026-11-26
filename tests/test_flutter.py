@@ -90,6 +90,14 @@ class App:
             os.unlink(self.log_path)
 
 
+def _ipv4(name: str) -> str:
+    """name's IPv4 address, not a link-local one. (gethostbyname fails on
+    some .local names that getaddrinfo resolves.)"""
+    addrs = [a[4][0] for a in socket.getaddrinfo(name, None, socket.AF_INET,
+                                                 socket.SOCK_STREAM)]
+    return next((a for a in addrs if not a.startswith("169.254.")), addrs[0])
+
+
 def _kill_mac_app():
     subprocess.run(["pkill", "-9", "-f", "tvm.app/Contents/MacOS/tvm"],
                    capture_output=True)
@@ -124,9 +132,18 @@ def _launch(device: str | None, ssh: bool = True) -> App:
             ["xcrun", "devicectl", "device", "process", "launch", "--device", dev,
              "--console", "--terminate-existing", "-e", env, IOS_BUNDLE_ID],
             stdout=log, stderr=subprocess.STDOUT)
-        host = socket.gethostbyname(f"{dev}.local")
+        host = _ipv4(f"{dev}.local")
     app = App(proc, log, host, frt_port)
     try:
+        # A device's app from before answers on the same port until
+        # devicectl has terminated it, which it has once it says the new
+        # one is launched: requests before that reach the old app, and are
+        # cut as it goes.
+        deadline = time.monotonic() + 60
+        while device is not None and "Launched application" not in app.log():
+            if proc.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError("devicectl did not launch the app")
+            time.sleep(0.1)
         app.connect(timeout=60)
         # frt answers before the app's first frame
         app.wait_for("key", "tab-tvm", timeout=30000)
@@ -597,6 +614,86 @@ def test_exit_ends_session(app: App, shell: Shell):
     app.wait_gone("key", f"session-ended-{shell.id}", timeout=10000)
     shell.setup(start=fresh)
     assert shell.run("echo back") == ("back", 0)
+
+
+SCROLLBACK = [f"line {i}" for i in range(1, 301)]
+
+
+def _cut_in_vim(shell: Shell, delay: float) -> int:
+    """Print SCROLLBACK, then open vim and, delay seconds later, end the
+    tab's connection under it, as iOS cutting the app's sockets does: its
+    dropbear process (the shell's parent) is sent SIGTERM and closes it
+    without an exit status. vim is left on the alternate screen, the lines
+    behind it. Returns the line the new shell's output starts at or after.
+    (Not SIGKILL: on main a task's SIGKILL goes to the host as it is and
+    kills the whole VM; #51 fixes that.)"""
+    out, rc = shell.run("for i in $(seq 1 300); do echo \"line $i\"; done")
+    assert (out, rc) == ("\n".join(SCROLLBACK), 0)
+    shell.scratch_dir()
+    at = shell.cursor_line()
+    # Started from a subshell, the killer is no job of the shell's, which
+    # would print "[1] <pid>" where the new shell's output is looked for.
+    shell.send(f"( (sleep {delay}; kill -TERM $PPID) & ); vim f\r")
+    shell.wait_alt(True)
+    return at + 1
+
+
+def _check_reconnected(shell: Shell, start: int):
+    """The new shell is on the main screen, under the old output."""
+    shell.setup(start=start)
+    assert shell.run("echo back") == ("back", 0)
+    buf = shell.buffer()
+    assert not buf["altBuffer"]
+    text = buf["text"]
+    assert "\n".join(SCROLLBACK) in text, "the old output is not in the scrollback"
+    assert text.index("line 300") < text.rindex("back")
+    assert buf["scrollBack"] > 0
+    assert buf["view"]["last"] == buf["cursor"]["line"] == buf["lineCount"] - 1, buf["view"]
+
+
+def test_reconnect_after_cut_keeps_scrollback(app: App, shell: Shell):
+    """A connection cut with vim open: Reconnect starts the new shell on the
+    main screen, the output from before vim scrolled back to above it."""
+    start = _cut_in_vim(shell, delay=1)
+    app.wait_for("key", f"session-ended-{shell.id}", timeout=10000)
+    assert "connection closed" in app.text(f"session-ended-{shell.id}")
+    assert shell.buffer()["altBuffer"]
+    app.tap("key", "session-reconnect")
+    app.wait_gone("key", f"session-ended-{shell.id}", timeout=10000)
+    _check_reconnected(shell, start)
+
+
+def _ios_launch(device: str, bundle: str):
+    """Bring an app to the front on the device (a running one is resumed)."""
+    r = subprocess.run(["xcrun", "devicectl", "device", "process", "launch",
+                        "--device", device.removesuffix(".local"), bundle],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_reconnects_after_background(app: App, shell: Shell, device):
+    """The app stops its SSH server when it goes to the background and
+    starts it on its return; a tab whose connection was lost before (vim
+    open) reconnects then by itself, with its scrollback. That is how a tab
+    cut by a suspension comes back. (The cut is the test's, before the app
+    goes: iOS suspends it in the background, and one long enough for iOS to
+    cut its sockets cuts frt's too.)"""
+    if device is None:
+        pytest.skip("the app is backgrounded on a device")
+    start = _cut_in_vim(shell, delay=1)
+    app.wait_for("key", f"session-ended-{shell.id}", timeout=10000)
+    assert shell.buffer()["altBuffer"]
+    _ios_launch(device, "com.apple.Preferences")
+    try:
+        time.sleep(10)
+    finally:
+        _ios_launch(device, IOS_BUNDLE_ID)
+    app.wait_gone("key", f"session-ended-{shell.id}", timeout=15000)
+    _check_reconnected(shell, start)
+    log = app.log()
+    assert "svc-stop dropbear: 0" in log, "the server was not stopped"
+    after = log[log.index("svc-stop dropbear: 0"):]
+    assert re.search(r"svc-start dropbear .*: 0 \d+", after), "the server was not started again"
 
 
 # --- Terminal ---

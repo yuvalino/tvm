@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'mdns.dart';
@@ -26,6 +27,18 @@ class WorkerController {
 
   bool _started = false;
   String _lineBuf = '';
+
+  /// Counts the starts of the server (dropbear, through startd): the app
+  /// stops it when it goes to the background, where iOS defuncts the
+  /// app's sockets, and starts it again on its return. The shell tabs cut
+  /// by that reconnect (ShellSession).
+  final ValueNotifier<int> serverStarts = ValueNotifier(0);
+
+  AppLifecycleListener? _lifecycle;
+
+  // startd's requests, in the order made: a pause's stop is answered
+  // before the resume's start goes.
+  Future<void> _requests = Future.value();
 
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
@@ -133,7 +146,48 @@ class WorkerController {
     if (result != 0) {
       _log('[ERROR] Failed to start TVM');
       _started = false;
+      return;
     }
+    _startServer();
+  }
+
+  // dropbear, a service of startd (tvm/startd.c), the VM's init task.
+  List<String> get _dropbearStart => [
+        'svc-start', 'dropbear', //
+        '-R', '-e', '-F', '-E', '-p', '$serverPort',
+      ];
+
+  Future<void> _startServer() async {
+    final add = await _startd(['svc-add', 'dropbear', '/tvm/bin/dropbear']);
+    if (!add.ok) return;
+    await _startDropbear();
+    _lifecycle ??= AppLifecycleListener(
+      onPause: () => _startd(['svc-stop', 'dropbear']),
+      onResume: _startDropbear,
+    );
+  }
+
+  // EALREADY on Darwin (startd replies with the host's errno numbers)
+  static const _eAlready = 37;
+
+  // A resume can come with dropbear still running (iOS sends one as the app
+  // first comes up, before any pause): EALREADY is fine then.
+  Future<void> _startDropbear() async {
+    final r = await _startd(_dropbearStart, fine: const {_eAlready});
+    if (r.ok) serverStarts.value++;
+  }
+
+  // One startd request, after any before it; `fine` are error codes that
+  // are expected, logged as info.
+  Future<StartdReply> _startd(List<String> fields, {Set<int> fine = const {}}) {
+    final done = _requests.then((_) async {
+      final r = await TvmBindings.instance.request(fields);
+      final info = r.ok || fine.contains(r.code);
+      _log('${info ? '[INFO]' : '[ERROR]'} startd: ${fields.join(' ')}: $r');
+      return r;
+    });
+    _requests = done;
+    return done;
   }
 
   // TVM output arrives here (on the main isolate). Buffer partial lines so a

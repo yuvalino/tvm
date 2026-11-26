@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -31,6 +32,12 @@ static char worker_initrc[PATH_MAX];
 static char worker_home[PATH_MAX];
 static char **worker_envp;
 static tvm_output_cb worker_cb;
+
+// The app's end of the channel to startd, the VM's init task (tvm/startd.c),
+// and the lock that keeps its requests one at a time.
+static int startd_fd = -1;
+static pthread_mutex_t startd_lock = PTHREAD_MUTEX_INITIALIZER;
+static int startd_answered;
 
 // Log a line to the console. Once the pipe exists it goes through the reader
 // thread (→ Dart callback → stderr + UI). During the synchronous part of
@@ -116,7 +123,8 @@ static char **build_envp(const char *const *overrides)
 }
 
 // Worker thread: reads the initrd and hands everything to tvm_start, which
-// boots the VM and execs dropbear on a thread of its own, and returns.
+// boots the VM and execs startd on a thread of its own, and returns. The
+// services (dropbear) are started through startd (tvm_startd_request).
 static void *worker_entry(void *arg)
 {
     (void)arg;
@@ -162,12 +170,10 @@ static void *worker_entry(void *arg)
         .nmounts = 1,
     };
 
-    char port_str[16];
-    snprintf(port_str, sizeof(port_str), "%d", worker_port);
-    char *argv[] = {"dropbear", "-R", "-e", "-F", "-E", "-p", port_str, NULL};
+    char *argv[] = {"startd", NULL};
 
-    app_log("tvm_app_start: booting, exec dropbear\n");
-    if (0 != fn_tvm_start("dropbear", argv, worker_envp, &cfg))
+    app_log("tvm_app_start: booting, exec startd\n");
+    if (0 != fn_tvm_start("startd", argv, worker_envp, &cfg))
         app_log("tvm_app_start: tvm_start failed: %s\n", strerror(errno));
 
     free(initrd_data);
@@ -269,6 +275,29 @@ TVM_EXPORT int tvm_app_start(const char *libtvm_path, int port,
     strncpy(worker_initrc, initrc_path, sizeof(worker_initrc) - 1);
     worker_initrc[sizeof(worker_initrc) - 1] = '\0';
 
+    // The channel to startd. The init task gets the host's fds 0-2 (dup'd
+    // on its thread, after tvm_start returns), so startd's end goes on fd 0;
+    // fd 0 gets /dev/null back once startd has answered (tvm_startd_request).
+    // AF_UNIX: iOS defuncts a suspended app's sockets but these.
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        app_log("tvm_app_start: socketpair() failed: %s\n", strerror(errno));
+        return -1;
+    }
+    if (dup2(sv[1], STDIN_FILENO) < 0) {
+        app_log("tvm_app_start: dup2(startd channel) failed: %s\n", strerror(errno));
+        close(sv[0]);
+        close(sv[1]);
+        return -1;
+    }
+    close(sv[1]);
+    startd_fd = sv[0];
+    fcntl(startd_fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(startd_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+
     int fds[2];
     if (pipe(fds) != 0) {
         app_log("tvm_app_start: pipe() failed: %s\n", strerror(errno));
@@ -304,4 +333,74 @@ TVM_EXPORT int tvm_app_start(const char *libtvm_path, int port,
     pthread_detach(worker_thread);
 
     return 0;
+}
+
+TVM_EXPORT int tvm_startd_request(const char *request, char *reply, int reply_size)
+{
+    if (reply_size < 1) {
+        errno = EINVAL;
+        return -1;
+    }
+    reply[0] = '\0';
+    if (startd_fd < 0) {
+        errno = ENOTCONN;
+        return -1;
+    }
+
+    pthread_mutex_lock(&startd_lock);
+    int ret = -1;
+    size_t len = strlen(request);
+    const char *p = request;
+    size_t left = len;
+    while (left) {
+        ssize_t n = write(startd_fd, p, left);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            goto out;
+        }
+        p += n;
+        left -= n;
+    }
+    if (len == 0 || request[len - 1] != '\n') {
+        while (write(startd_fd, "\n", 1) < 0) {
+            if (errno != EINTR)
+                goto out;
+        }
+    }
+
+    // The reply line, without its newline; a longer one is cut short.
+    int got = 0;
+    for (;;) {
+        char c;
+        ssize_t n = read(startd_fd, &c, 1);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            if (n == 0)
+                errno = ECONNRESET;
+            goto out;
+        }
+        if (c == '\n')
+            break;
+        if (got < reply_size - 1)
+            reply[got++] = c;
+    }
+    reply[got] = '\0';
+    ret = 0;
+
+    // startd has its end (the init task dup'd fd 0 before exec): give the
+    // app's fd 0 back to /dev/null.
+    if (!startd_answered) {
+        startd_answered = 1;
+        int null = open("/dev/null", O_RDONLY);
+        if (null >= 0) {
+            dup2(null, STDIN_FILENO);
+            if (null != STDIN_FILENO)
+                close(null);
+        }
+    }
+out:
+    pthread_mutex_unlock(&startd_lock);
+    return ret;
 }
