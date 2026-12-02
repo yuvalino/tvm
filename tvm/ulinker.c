@@ -3134,6 +3134,20 @@ static void *dlsym_internal(struct ulinker *ulinker, void *handle, const char *s
     return NULL;
 }
 
+// A host symbol for the linker's own use: the external libraries alone, so
+// no image the linker mapped can stand in for it.
+static void *dlsym_external(struct ulinker *ulinker, const char *symbol)
+{
+    void *a = NULL;
+    DLINFO_LOCK(ulinker);
+    for (struct dlinfo *dl = ulinker->ul_dlinfo; dl && !a; dl = dl->dl_next) {
+        if (dl->dl_type == DLT_EXTERNAL)
+            a = lookup_symbol_external((struct dlinfo_external *)dl, symbol, NULL);
+    }
+    DLINFO_UNLOCK(ulinker);
+    return a;
+}
+
 static struct dlinfo *load_elf64_library(struct ulinker *ulinker, const char *filename, int fd, ssize_t file_size, unsigned char *ident, int flags)
 {
     struct dlinfo *ret = NULL;
@@ -4085,6 +4099,71 @@ static int link_library_elf64(struct dlinfo_elf64 *dl)
     return 0;
 }
 
+/*
+ * Objective-C: register an image's selector references.
+ *
+ * dyld hands every image to libobjc, which replaces each __objc_selrefs slot
+ * (a pointer to the name in __objc_methname) with the runtime's SEL for it.
+ * libobjc never sees this linker's images, so without this every message is
+ * sent with an unregistered selector and the first one aborts.
+ *
+ * Enough for an image that only messages classes libobjc already knows: its
+ * class references and @"literals" are ordinary imports. Classes, categories
+ * and protocols of its own are not registered. Runs after the chained fixups
+ * (a slot holds its name's address) and before the constructors, which may
+ * message. sel_registerName is the host's (dlsym_external), looked up only
+ * once an image has selectors; it copies the name, so the SEL outlives the
+ * image.
+ */
+static void macho64_objc_fixup(struct dlinfo_macho64 *dl)
+{
+    void *(*sel_registerName)(const char *) = NULL;
+    int warned = 0;
+
+    const struct load_command *lc = dl->dlm64_lc;
+    for (size_t i = 0; i < dl->dlm64_hdr.ncmds; ++i, lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize)) {
+        if (lc->cmd != LC_SEGMENT_64)
+            continue;
+
+        const struct segment_command_64 *sc = (const struct segment_command_64 *)lc;
+
+        // segname and sectname are not terminated when they fill their
+        // field, so every comparison here is bounded
+        if (0 != strncmp(sc->segname, "__DATA", 6))
+            continue;
+
+        const struct section_64 *sect = (const struct section_64 *)((uintptr_t)sc + sizeof(struct segment_command_64));
+
+        for (size_t j = 0; j < sc->nsects; ++j, sect++) {
+            // "__objc_classlist" is exactly the 16 bytes of the field
+            if (!warned && sect->size &&
+                (0 == strncmp(sect->sectname, "__objc_classlist", sizeof(sect->sectname)) ||
+                 0 == strncmp(sect->sectname, "__objc_catlist", sizeof(sect->sectname)))) {
+                PRINT("warning: Mach-O \"%s\" has Objective-C classes or categories of its own (%.16s); this linker does not register them and the runtime will not see them",
+                      DLBASE(dl)->dl_name, sect->sectname);
+                warned = 1;
+                continue;
+            }
+
+            if (0 != strncmp(sect->sectname, "__objc_selrefs", sizeof(sect->sectname)))
+                continue;
+
+            if (!sel_registerName &&
+                !(sel_registerName = (void *(*)(const char *))dlsym_external(DLBASE(dl)->dl_linker, "sel_registerName"))) {
+                PRINT("warning: Mach-O \"%s\" references Objective-C selectors but the host has no sel_registerName(); leaving them unregistered",
+                      DLBASE(dl)->dl_name);
+                return;
+            }
+
+            uintptr_t *slot = (uintptr_t *)(dl->dlm64_load_bias + sect->addr);
+            for (size_t n = sect->size / sizeof(uintptr_t); n; --n, ++slot) {
+                if (*slot)
+                    *slot = (uintptr_t)sel_registerName((const char *)*slot);
+            }
+        }
+    }
+}
+
 static int link_library_macho64(struct dlinfo_macho64 *dl)
 {
     if (!dl->dlm64_chainedfixups_imports)
@@ -4162,6 +4241,8 @@ static int link_library_macho64(struct dlinfo_macho64 *dl)
             }
         }
     }
+
+    macho64_objc_fixup(dl);
 
     DLBASE(dl)->dl_linked = 1;
     return 0;
