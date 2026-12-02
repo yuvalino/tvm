@@ -4085,10 +4085,135 @@ static int link_library_elf64(struct dlinfo_elf64 *dl)
     return 0;
 }
 
+/*
+ * Objective-C: register an image's selector references.
+ *
+ * dyld hands every image it maps to libobjc (map_images), which, among much
+ * else, replaces each __objc_selrefs slot -- a rebase onto a string in the
+ * image's own __objc_methname -- with the runtime's uniqued SEL for that
+ * name. This linker is not dyld and libobjc never sees its images, so the
+ * slots keep pointing at plain C strings. arm64 dispatches through
+ * __objc_stubs ("_objc_msgSend$name"), each of which loads its slot and
+ * tail-calls objc_msgSend, so every message is sent with a selector the
+ * runtime has never registered and the process dies on the first one.
+ *
+ * Registering the names here is enough for an image that only messages
+ * classes libobjc already knows (Foundation, CoreFoundation). Everything
+ * else such an image needs -- its __objc_classrefs entries, the isa of its
+ * __cfstring literals -- are ordinary external symbols that the import
+ * resolution above binds like any other.
+ *
+ * Run after the fixup chains, so a slot already holds its methname pointer,
+ * and before the constructors, which may message. It is idempotent: a SEL
+ * is the address of the uniqued name, so sel_registerName() of one is
+ * itself. The slots are writable: __DATA and __DATA_CONST are both mapped
+ * from an initprot of rw-, and unlike dyld this linker does not drop
+ * __DATA_CONST back to r-- once the fixups are in.
+ *
+ * This is the "Fix up @selector references" block of objc4's _read_images
+ * and nothing else of it. It keeps to that block in the two places that
+ * matter: the selectors are registered before any class would be read,
+ * which is the order the relative method lists need, and the sections are
+ * looked for in the __DATA* and __AUTH* segments alone, as objc4's
+ * foreach_data_segment has it and as dyld's
+ * UnsafeHeader::findObjCDataSection has it with the __DATA prefix. An
+ * __objc_selrefs outside them is not the runtime's, and __TEXT is mapped
+ * without write. (__AUTH* is arm64e, whose pointer format
+ * link_library_macho64 rejects above; it is matched to keep the rule
+ * theirs, not because an image here can carry one.)
+ *
+ * Where this departs from _read_images, and why:
+ *
+ *  - It registers through the public sel_registerName, which takes selLock
+ *    per call and always copies the name. _read_images holds selLock across
+ *    the whole image and passes sel_registerNameNoLock(name,
+ *    hi->isBundle()), copying for a bundle alone. Copying is right here for
+ *    the bundle's own reason: ulinker_dlclose can unmap the image whose
+ *    __objc_methname the name lives in, and a SEL registered without a copy
+ *    would point into it. It costs nothing for a name the runtime already
+ *    knows -- every Foundation selector here -- which is returned before the
+ *    argument is reached.
+ *
+ *  - It skips null slots, where _read_images calls sel_cname() on every one.
+ *    No compiler emits a null selref, and this linker need not assume it.
+ *
+ *  - It has no equivalent of _read_images' dyldObjCRefsOptimized() guard,
+ *    which skips images whose refs dyld already uniqued into the shared
+ *    cache. No image this linker maps is one of those.
+ *
+ *  - It registers every __objc_selrefs section it finds, as objc4 does by
+ *    walking all of the data segments; dyld's findObjCDataSection stops at
+ *    the first one. No compiler emits a second.
+ *
+ *  - The rest of _read_images is simply absent. An image with Objective-C
+ *    classes or categories of its own needs class realization, category
+ *    attachment and +load, and gets a warning here instead. __objc_protolist
+ *    and the protocol references go unregistered, where _read_images would
+ *    call remapProtocolRef(), so an image-local @protocol() record is one
+ *    that -conformsToProtocol: can miss. __objc_msgrefs, which _read_images
+ *    fixes up under SUPPORT_FIXUP, is untouched; arm64 does not emit it.
+ */
+static void macho64_objc_fixup(struct dlinfo_macho64 *dl)
+{
+    void *(*sel_registerName)(const char *) = NULL;
+    int warned = 0;
+
+    const struct load_command *lc = dl->dlm64_lc;
+    for (size_t i = 0; i < dl->dlm64_hdr.ncmds; ++i, lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize)) {
+        if (lc->cmd != LC_SEGMENT_64)
+            continue;
+
+        const struct segment_command_64 *sc = (const struct segment_command_64 *)lc;
+
+        // segname and sectname are not terminated when they fill their
+        // field, so every comparison here is bounded
+        if (0 != strncmp(sc->segname, "__DATA", 6) && 0 != strncmp(sc->segname, "__AUTH", 6))
+            continue;
+
+        const struct section_64 *sect = (const struct section_64 *)((uintptr_t)sc + sizeof(struct segment_command_64));
+
+        for (size_t j = 0; j < sc->nsects; ++j, sect++) {
+            // "__objc_classlist" is exactly the 16 bytes of the field
+            if (!warned && sect->size &&
+                (0 == strncmp(sect->sectname, "__objc_classlist", sizeof(sect->sectname)) ||
+                 0 == strncmp(sect->sectname, "__objc_catlist", sizeof(sect->sectname)))) {
+                PRINT("warning: Mach-O \"%s\" has Objective-C classes or categories of its own (%.16s); this linker does not register them and the runtime will not see them",
+                      DLBASE(dl)->dl_name, sect->sectname);
+                warned = 1;
+                continue;
+            }
+
+            if (0 != strncmp(sect->sectname, "__objc_selrefs", sizeof(sect->sectname)))
+                continue;
+
+            if (!sel_registerName) {
+                uintptr_t sym = (uintptr_t)dlsym_internal(DLBASE(dl)->dl_linker, RTLD_DEFAULT,
+                                                          "sel_registerName", NULL, 1, 0, DLBASE(dl));
+                if (!sym) {
+                    PRINT("warning: Mach-O \"%s\" references Objective-C selectors but sel_registerName() was not found; leaving them unregistered",
+                          DLBASE(dl)->dl_name);
+                    return;
+                }
+                sel_registerName = (void *(*)(const char *))sym;
+            }
+
+            uintptr_t *slot = (uintptr_t *)(dl->dlm64_load_bias + sect->addr);
+            for (size_t n = sect->size / sizeof(uintptr_t); n; --n, ++slot) {
+                if (*slot)
+                    *slot = (uintptr_t)sel_registerName((const char *)*slot);
+            }
+        }
+    }
+}
+
 static int link_library_macho64(struct dlinfo_macho64 *dl)
 {
-    if (!dl->dlm64_chainedfixups_imports)
+    if (!dl->dlm64_chainedfixups_imports) {
+        // nothing to bind or rebase, but the image can still carry
+        // Objective-C sections
+        macho64_objc_fixup(dl);
         return 0;
+    }
 
     if (dl->dlm64_chainedfixups_imports_format != DYLD_CHAINED_IMPORT) {
         ERROR("failed to link Mach-O \"%s\": unknown chained fixups imports format %d", DLBASE(dl)->dl_name, dl->dlm64_chainedfixups_imports_format);
@@ -4162,6 +4287,8 @@ static int link_library_macho64(struct dlinfo_macho64 *dl)
             }
         }
     }
+
+    macho64_objc_fixup(dl);
 
     DLBASE(dl)->dl_linked = 1;
     return 0;
