@@ -3970,6 +3970,85 @@ TEST(TTYCloseSlave) {
     ASSERT_NEQ(-1, open(ptsname(master), O_RDWR | O_NOCTTY));
 }
 
+// Once the last slave closes, the master reads what was written and then an
+// end of file, and polls readable for it; a slave opened again works anew.
+// The master never saw the end: TVM itself held the slave's end open.
+TEST(TTYSlaveHangup) {
+    int master, slave;
+    ASSERT_EQ(0, openpty(&master, &slave, NULL, NULL, NULL));
+    char name[64];
+    snprintf(name, sizeof(name), "%s", ptsname(master));
+    ASSERT_EQ(2, write(slave, "x\n", 2));
+    ASSERT_EQ(0, close(slave));
+
+    char buf[16];
+    ASSERT_EQ(3, read(master, buf, sizeof(buf)));
+    ASSERT_EQ(0, memcmp(buf, "x\r\n", 3));
+    struct pollfd pfd = { .fd = master, .events = POLLIN };
+    ASSERT_EQ(1, poll(&pfd, 1, 5000));
+    ASSERT_EQ(0, read(master, buf, sizeof(buf)));
+
+    slave = open(name, O_RDWR | O_NOCTTY);
+    ASSERT_NEQ(slave, -1);
+    ASSERT_EQ(1, write(slave, "y", 1));
+    ASSERT_EQ(1, read(master, buf, sizeof(buf)));
+    ASSERT_EQ(buf[0], 'y');
+    ASSERT_EQ(3, write(master, "in\n", 3));
+    ASSERT_EQ(3, read(slave, buf, sizeof(buf)));
+    ASSERT_EQ(0, memcmp(buf, "in\n", 3));
+    ASSERT_EQ(0, close(slave));
+    ASSERT_EQ(0, close(master));
+}
+
+// forkpty(): the child on the slave, as its controlling terminal in a new
+// session. libutil's opened a pty of the host's and forked the host process.
+TEST(TTYForkpty) {
+    int master;
+    struct winsize ws = { .ws_row = 24, .ws_col = 80 };
+    pid_t p = forkpty(&master, NULL, NULL, &ws);
+    ASSERT_NEQ(p, -1);
+    if (!p) {
+        struct winsize w;
+        int ok = isatty(0) && isatty(1) && getsid(0) == getpid() &&
+                 0 == ioctl(0, TIOCGWINSZ, &w) && w.ws_col == 80 &&
+                 -1 != open("/dev/tty", O_RDWR | O_NOCTTY);
+        (void)write(1, ok ? "ok\n" : "no\n", 3);
+        _exit(3);
+    }
+    char buf[64];
+    size_t n = 0;
+    ssize_t r;
+    while (n < sizeof(buf) && (r = read(master, buf + n, sizeof(buf) - n)) > 0)
+        n += r;
+    ASSERT_EQ(r, 0);    // the end, once the child is gone
+    ASSERT_EQ(n, 4);
+    ASSERT_EQ(0, memcmp(buf, "ok\r\n", 4));
+    int s;
+    ASSERT_EQ(p, waitpid(p, &s, 0));
+    ASSERT_EQ(WEXITSTATUS(s), 3);
+    ASSERT_EQ(0, close(master));
+}
+
+#ifdef TCSASOFT
+// TCSASOFT (CPython's getpass passes it) sets the rest and keeps the
+// hardware settings; it was EINVAL.
+TEST(TTYTcsetattrSoft) {
+    int master, slave;
+    ASSERT_EQ(0, openpty(&master, &slave, NULL, NULL, NULL));
+    struct termios t;
+    ASSERT_EQ(0, tcgetattr(slave, &t));
+    tcflag_t cflag = t.c_cflag;
+    t.c_lflag &= ~ECHO;
+    t.c_cflag ^= CSTOPB;
+    ASSERT_EQ(0, tcsetattr(slave, TCSAFLUSH | TCSASOFT, &t));
+    ASSERT_EQ(0, tcgetattr(slave, &t));
+    ASSERT_EQ(t.c_lflag & ECHO, 0);
+    ASSERT_EQ(t.c_cflag, cflag);
+    ASSERT_EQ(0, close(slave));
+    ASSERT_EQ(0, close(master));
+}
+#endif
+
 static int got_sig = 0;
 static void sighup_handler(int signo) {
     got_sig++;
