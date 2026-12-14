@@ -2115,6 +2115,12 @@ def test_kill_zero(sshi: spawn):
     sshi.expect("rc=1")
     sshi.expect(r"\$ ")
 
+def test_kill_9_child(sshi: spawn):
+    """kill -9 of a child kills that child: SIGKILL sent as it was to a host
+    thread killed the host process, every session with it."""
+    out, _ = _sh(sshi, "sleep 30 & kill -9 $!; wait $!; echo status=$?")
+    assert "status=137" in _lines(out), out
+
 def test_trap_and_fork(sshi: spawn):
     """Trap handler in parent should not fire in child."""
     sshi.sendline("trap 'echo TRAPPED' USR1; sh -c 'kill -USR1 $$' 2>/dev/null; echo parent_ok")

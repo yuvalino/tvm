@@ -204,6 +204,100 @@ TEST(ProcKill) {
     ASSERT_EQ(WTERMSIG(s), 11);
 }
 
+// SIGKILL kills the task it is sent to: the host's pthread_kill(SIGKILL)
+// killed the whole host process, every task with it.
+TEST(ProcSigkill) {
+    pid_t p = fork();
+    ASSERT_NEQ(p, -1);
+    if (!p) {
+        PHASE_SET(1);
+        for (;;)
+            pause();
+    }
+    PHASE_WAIT(1);
+    ASSERT_EQ(kill(p, SIGKILL), 0);
+    int s;
+    ASSERT_EQ(p, waitpid(p, &s, 0));
+    ASSERT_EQ(WIFSIGNALED(s), 1);
+    ASSERT_EQ(WTERMSIG(s), SIGKILL);
+
+    // and raise(SIGKILL) the task that raises it
+    p = fork();
+    ASSERT_NEQ(p, -1);
+    if (!p) {
+        raise(SIGKILL);
+        _exit(1);
+    }
+    ASSERT_EQ(p, waitpid(p, &s, 0));
+    ASSERT_EQ(WIFSIGNALED(s), 1);
+    ASSERT_EQ(WTERMSIG(s), SIGKILL);
+}
+
+// alarm() is the task's: the host's armed the host process's timer, and its
+// SIGALRM ended every task.
+static volatile sig_atomic_t alarm_got;
+static void alarm_handler(int sig) { alarm_got = sig; }
+
+TEST(ProcAlarm) {
+    pid_t p = fork();
+    ASSERT_NEQ(p, -1);
+    if (!p) {
+        alarm(1);   // default action: this task ends
+        for (;;)
+            pause();
+    }
+    int s;
+    ASSERT_EQ(p, waitpid(p, &s, 0));
+    ASSERT_EQ(WIFSIGNALED(s), 1);
+    ASSERT_EQ(WTERMSIG(s), SIGALRM);
+
+    struct sigaction sa = { .sa_handler = alarm_handler }, old;
+    sigemptyset(&sa.sa_mask);
+    ASSERT_EQ(0, sigaction(SIGALRM, &sa, &old));
+    alarm_got = 0;
+    ASSERT_EQ(0u, alarm(5));
+    ASSERT_EQ(5u, alarm(1));       // what is left of the first, rounded up
+    while (!alarm_got)
+        pause();
+    ASSERT_EQ(alarm_got, SIGALRM);
+    ASSERT_EQ(0u, alarm(0));
+    ASSERT_EQ(0, sigaction(SIGALRM, &old, NULL));
+}
+
+// waitid() waits for the task's children (it went to the host's), and
+// WNOWAIT leaves the child to be waited for again.
+TEST(ProcWaitid) {
+    pid_t p = fork();
+    ASSERT_NEQ(p, -1);
+    if (!p)
+        _exit(5);
+    siginfo_t si;
+    ASSERT_EQ(0, waitid(P_PID, p, &si, WEXITED | WNOWAIT));
+    ASSERT_EQ(si.si_pid, p);
+    ASSERT_EQ(si.si_code, CLD_EXITED);
+    ASSERT_EQ(si.si_status, 5);
+    ASSERT_EQ(0, waitid(P_ALL, 0, &si, WEXITED));
+    ASSERT_EQ(si.si_pid, p);
+    ASSERT_EQ(si.si_status, 5);
+    ASSERT_EQ(-1, waitid(P_PID, p, &si, WEXITED));
+    ASSERT_EQ(errno, ECHILD);
+
+    p = fork();
+    ASSERT_NEQ(p, -1);
+    if (!p) {
+        PHASE_SET(1);
+        for (;;)
+            pause();
+    }
+    PHASE_WAIT(1);
+    ASSERT_EQ(0, waitid(P_PID, p, &si, WEXITED | WNOHANG));
+    ASSERT_EQ(si.si_pid, 0);
+    ASSERT_EQ(0, kill(p, SIGTERM));
+    ASSERT_EQ(0, waitid(P_PID, p, &si, WEXITED));
+    ASSERT_EQ(si.si_code, CLD_KILLED);
+    ASSERT_EQ(si.si_status, SIGTERM);
+}
+
 TEST(ProcParent) {
     int pip[2];
     int pip2[2];
