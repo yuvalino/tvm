@@ -73,10 +73,18 @@ class _KeyboardInputState extends State<KeyboardInput> with TextInputClient {
     _connection = TextInput.attach(
       this,
       const TextInputConfiguration(
-        // Not plain text: no autocapitalisation or smart punctuation.
-        inputType: TextInputType.emailAddress,
+        // iOS's ASCII-capable keyboard: the standard layout and symbol pages
+        // (the email keyboard's layout varies with the iOS version and can
+        // leave out ':'), limited to ASCII. It is not a password field:
+        // nothing is obscured and there are no autofill hints.
+        inputType: TextInputType.visiblePassword,
         inputAction: TextInputAction.newline,
         keyboardAppearance: Brightness.dark,
+        // Typed text goes to a shell as is: no capitalisation (also the
+        // default), no autocorrection, no curly quotes or long dashes.
+        textCapitalization: TextCapitalization.none,
+        smartDashesType: SmartDashesType.disabled,
+        smartQuotesType: SmartQuotesType.disabled,
         autocorrect: false,
         enableSuggestions: false,
         enableIMEPersonalizedLearning: false,
