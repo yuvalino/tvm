@@ -70,6 +70,7 @@
 #include <crypt.h>
 #include <sys/vfs.h>
 #include <sys/epoll.h>
+#include <sys/sendfile.h>
 #include <sys/timerfd.h>
 #include <asm/prctl.h>
 #include <malloc.h>   // memalign, pvalloc
@@ -1750,6 +1751,7 @@ struct tvm_tls {
 
     compar_t tls_bsearch_compar;
     compar_t tls_qsort_compar;
+    void (*tls_once_routine)(void);   // pthread_once's, while the host runs it
 #if defined(__APPLE__)
     CFDictionaryApplierFunction tls_CFDictionaryApplyFunction_function;
     // sysctl(): the last name-to-mib translation, see the interposer
@@ -1831,6 +1833,7 @@ static inline struct tvm_tls *tvm_tls(void) {
 #define sigshutup                   (tvm_tls()->tls_sigshutup)
 #define bsearch_compar              (tvm_tls()->tls_bsearch_compar)
 #define qsort_compar                (tvm_tls()->tls_qsort_compar)
+#define once_routine                (tvm_tls()->tls_once_routine)
 #if defined(__APPLE__)
 #define CFDictionaryApplyFunction_function (tvm_tls()->tls_CFDictionaryApplyFunction_function)
 #endif
@@ -3739,6 +3742,10 @@ struct file_stream {
     pthread_t fs_flock_owner; // the thread the guest's flockfile() holds are by, while fs_flock_n > 0 (stream_flock_count)
     int fs_flock_n;
     pid_t fs_pid;    // popen(): the child running the command, reaped by pclose()
+    // ungetc() on a stream read through f_ops (a VFS file: no libc FILE
+    // buffer to push into): the character + 1, 0 for none. The next fgetc(),
+    // fgets() or fread() of the stream starts with it; fseek() drops it.
+    int fs_ungetc;
 
     struct dirent fs_dirent; // for dirs only
     char fs_dirent_name[NAME_MAX+1]; // incase dirent->d_name is defined as zero-length array
@@ -6948,6 +6955,55 @@ static struct vfs_node *vfs_host_node(const char *path, int mount_id)
     return vn;
 }
 
+/*
+ * A link of the host's on the way to the host path `path`, whose target
+ * the host would look for in its own namespace: a link into a mount
+ * (venv's bin/python3 -> /tvm/bin/python3, `ln -s /tvm/bin/bash ~/sh`)
+ * was not found at all, as the host has no /tvm. Only when the host does
+ * not find `path` (followed to the end unless `nofollow`): then the first
+ * link on the way is spliced in as the resolver splices a cpio link, its
+ * target (relative: from its directory) with the rest of the path behind
+ * it, in `next` (normalized), for the walk to start over with: 1. 0 when
+ * the host's answer stands (it found the path, or no link is on the way).
+ */
+static int vfs_host_link(const char *path, int nofollow, char *next)
+{
+    struct stat st;
+    if (0 == fstatat(AT_FDCWD, path, &st, nofollow ? AT_SYMLINK_NOFOLLOW : 0) ||
+        (errno != ENOENT && errno != ENOTDIR))
+        return 0;
+
+    size_t n = strlen(path);
+    char prefix[PATH_MAX];
+    for (size_t i = 1; i <= n; i++) {
+        if (path[i] != '/' && path[i] != 0)
+            continue;
+        if (i == n && nofollow)
+            break;
+        memcpy(prefix, path, i);
+        prefix[i] = 0;
+        if (0 != fstatat(AT_FDCWD, prefix, &st, AT_SYMLINK_NOFOLLOW))
+            break;      /* not there: the host's ENOENT */
+        if (!S_ISLNK(st.st_mode))
+            continue;
+
+        char target[PATH_MAX];
+        ssize_t len = readlink(prefix, target, sizeof(target) - 1);
+        if (len <= 0)
+            break;
+        target[len] = 0;
+        if (path[i] && vfs_path_join(target, path + i + 1))
+            return 0;
+        char *slash = strrchr(prefix, '/');
+        slash[slash == prefix ? 1 : 0] = 0;     /* the link's directory */
+        if (!normalize_path(prefix, target, next))
+            return 0;
+        return 1;
+    }
+    errno = ENOENT;
+    return 0;
+}
+
 static int vfs_resolve_walk(const char *abspath, unsigned flags, struct vfs_res *out, struct vfs_walk *w)
 {
     memset(out, 0, sizeof(*out));
@@ -7176,6 +7232,17 @@ restart:;
     return 0;
 
 host:
+    /* a link of the host's into a mount (vfs_host_link): from the root
+       again, in the namespace it names */
+    if (vfs_root && vfs_host_link(out->path, (flags & VR_NOFOLLOW) && !trailing, tmp)) {
+        if (++w->nlinks > MAXSYMLINKS) {
+            errno = ELOOP;
+            return -1;
+        }
+        w->host_mount_id = 0;
+        goto restart;
+    }
+
     /* the host's: a transient node of the path in out->path, of the bind
        it is under; with the "/" for the host to apply */
     if (trailing && path_add_slash(out->path))
@@ -7579,6 +7646,13 @@ static int vfs_node_access(struct vfs_node *vn, const char *path, int mode, int 
 {
     if (vn->vn_ops->o_access)
         return vn->vn_ops->o_access(vn, path, mode, flags);
+    // a cpio mount is read-only whatever its modes say, as access(2) answers
+    // for a read-only file system (pip, for one, installs into a writable
+    // site-packages and falls back to the user's only when this says no)
+    if (vn->vn_kind == VN_CPIO && (mode & W_OK)) {
+        errno = EROFS;
+        return -1;
+    }
     struct stat st;
     if (0 != vfs_node_stat(vn, path, &st, flags))
         return -1;
@@ -8461,7 +8535,8 @@ static int vfsop_fchown(struct file *file, uid_t owner, gid_t group)
 
 static int vfsop_ioctl(struct file *file, unsigned long request, void *arg)
 {
-    errno = ENOTSUP;
+    // not a device: what the kernel answers for a regular file or directory
+    errno = ENOTTY;
     return -1;
 }
 
@@ -11835,9 +11910,11 @@ static void initrc_cmd_mount(const char *arg)
     }
 
     if (type == TVM_MOUNT_BIND) {
+        // A relative source is taken from the current directory, as a cpio
+        // file's host path is (the CLI's init.rc names the build output so)
         char source[PATH_MAX];
-        if (hostpath[0] != '/' || !normalize_path("/", hostpath, source)) {
-            INFO("initrc: mount: bind source must be absolute, got '%s'", hostpath);
+        if (!normalize_path(hostpath[0] == '/' ? "/" : NULL, hostpath, source)) {
+            INFO("initrc: mount: bad bind source '%s'", hostpath);
             return;
         }
         if (0 != vfs_bind(source, guestpath))
@@ -12475,6 +12552,28 @@ static void tvm_parse_noemu(void)
         noemu_list = VMCALL(strdup, env);
 }
 
+// Whether TVM_NOEMU names the program at `resolved`, by path or basename.
+static int noemu_list_has(const char *resolved)
+{
+    const char *basename = strrchr(resolved, '/');
+    basename = basename ? basename + 1 : resolved;
+
+    const char *p = noemu_list;
+    while (*p) {
+        const char *end = strchr(p, ':');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+
+        if ((len == strlen(resolved) && strncmp(p, resolved, len) == 0) ||
+            (len == strlen(basename) && strncmp(p, basename, len) == 0)) {
+            return 1;
+        }
+
+        p += len;
+        if (*p == ':') p++;
+    }
+    return 0;
+}
+
 static int is_noemu_binary(const char *pathname)
 {
     if (noemu_global)
@@ -12482,9 +12581,16 @@ static int is_noemu_binary(const char *pathname)
     if (!noemu_list)
         return 0;
 
+    // The program by its guest path, links resolved and a bind kept by its
+    // mount point: /tvm/bin/clang is the TVM_NOEMU entry /tvm/bin/llvm, a
+    // file the CLI's init.rc binds from the build output, whose path names
+    // the program nowhere.
+    char resolved[PATH_MAX];
+    if (0 == vfs_realpath(pathname, resolved) && noemu_list_has(resolved))
+        return 1;
+
     // What the program is: through the VFS's binds and links first (/bin/sh
     // is /tvm/bin/bash, the TVM_NOEMU entry), then the host's links.
-    char resolved[PATH_MAX];
     if (0 != vfs_backing_path(pathname, resolved)) {
         strncpy(resolved, pathname, PATH_MAX - 1);
         resolved[PATH_MAX - 1] = 0;
@@ -12508,23 +12614,7 @@ static int is_noemu_binary(const char *pathname)
         }
     }
 
-    const char *basename = strrchr(resolved, '/');
-    basename = basename ? basename + 1 : resolved;
-
-    const char *p = noemu_list;
-    while (*p) {
-        const char *end = strchr(p, ':');
-        size_t len = end ? (size_t)(end - p) : strlen(p);
-
-        if ((len == strlen(resolved) && strncmp(p, resolved, len) == 0) ||
-            (len == strlen(basename) && strncmp(p, basename, len) == 0)) {
-            return 1;
-        }
-
-        p += len;
-        if (*p == ':') p++;
-    }
-    return 0;
+    return noemu_list_has(resolved);
 }
 
 
@@ -13054,6 +13144,7 @@ FUNCTION_DEFINE1(DIR *, fdopendir, int, fd) {
         task_filestreamdealloc_locked(current, fs);
         task_unlock(current);
         tvm_sig_leave();
+        errno = EBADF;
         return NULL;
     }
 
@@ -13153,6 +13244,29 @@ FUNCTION_DEFINE1(struct dirent *, readdir, DIR *, dir) {
     file_unlock(file, 1);
     tvm_sig_leave();
     return de;
+}
+
+/*
+ * readdir_r(3): the reentrant one, which Rust's std::fs::read_dir uses on
+ * Darwin. The host's was handed TVM's DIR (a struct file_stream) and read it
+ * as its own: SIGSEGV (ripgrep's directory walk). Each stream has its own
+ * entry buffer, so readdir() here is reentrant per stream already.
+ */
+FUNCTION_DEFINE3(int, readdir_r, DIR *, dir, struct dirent *, entry, struct dirent **, result) {
+    int saved = errno;
+    errno = 0;
+    struct dirent *de = VMCALL(readdir, dir);
+    if (!de) {
+        int err = errno;
+        errno = saved;
+        *result = NULL;
+        return err;
+    }
+    memcpy(entry, de, offsetof(struct dirent, d_name));
+    snprintf(entry->d_name, sizeof(entry->d_name), "%s", de->d_name);
+    *result = entry;
+    errno = saved;
+    return 0;
 }
 
 FUNCTION_DEFINE1(int, dirfd, DIR *, dir) {
@@ -13716,11 +13830,19 @@ retry:
         return 0;
     }
     
-    ssize_t r = file->f_ops->f_read(file, ptr, size * nmemb, -1);
+    size_t pushed = 0;
+    struct file_stream *ufs = file_stream_fp(stream);
+    if (ufs->fs_ungetc && nmemb) {
+        *(unsigned char *)ptr = (unsigned char)(ufs->fs_ungetc - 1);
+        ufs->fs_ungetc = 0;
+        pushed = 1;
+    }
+    ssize_t r = size * nmemb > pushed ?
+        file->f_ops->f_read(file, (char *)ptr + pushed, size * nmemb - pushed, -1) : 0;
     if (r < 0)
-        ret = 0;
+        ret = pushed;
     else
-        ret = (size_t)r;
+        ret = pushed + (size_t)r;
     
     file_unlock(file, 1);
     tvm_sig_leave();
@@ -13737,6 +13859,10 @@ FUNCTION_DEFINE3(int, fseek, FILE *, stream, long, offset, int, whence) {
 
     int ret;
     if (file->f_ops && file->f_ops->f_lseek) {
+        // SEEK_CUR is from the stream's position, before a pushed-back char
+        if (whence == SEEK_CUR && file_stream_fp(stream)->fs_ungetc)
+            offset--;
+        file_stream_fp(stream)->fs_ungetc = 0;
         ret = file->f_ops->f_lseek(file, offset, whence) < 0 ? -1 : 0;
     } else {
         file_unlock(file, 0);
@@ -13759,6 +13885,8 @@ FUNCTION_DEFINE1(long, ftell, FILE *, stream) {
     long ret;
     if (file->f_ops && file->f_ops->f_lseek) {
         ret = (long)file->f_ops->f_lseek(file, 0, SEEK_CUR);
+        if (ret > 0 && file_stream_fp(stream)->fs_ungetc)
+            ret--;
     } else {
         file_unlock(file, 0);
         ret = ftell(real_fp(stream));
@@ -14110,7 +14238,16 @@ retry:
         return ret;
     }
     
-    char c;
+    struct file_stream *ufs = file_stream_fp(stream);
+    if (ufs->fs_ungetc) {
+        int uc = ufs->fs_ungetc - 1;
+        ufs->fs_ungetc = 0;
+        file_unlock(file, 1);
+        tvm_sig_leave();
+        return uc;
+    }
+
+    unsigned char c;
     ssize_t r = file->f_ops->f_read(file, &c, 1, -1);
     file_unlock(file, 1);
     tvm_sig_leave();
@@ -14159,9 +14296,15 @@ retry:
     }
     
     int err = 0;
-    int i;
+    int i = 0;
     char c = 0;
-    for (i = 0; i < (size - 1) && c != '\n'; i++)
+    struct file_stream *ufs = file_stream_fp(stream);
+    if (ufs->fs_ungetc) {
+        c = (char)(ufs->fs_ungetc - 1);
+        ufs->fs_ungetc = 0;
+        s[i++] = c;
+    }
+    for (; i < (size - 1) && c != '\n'; i++)
     {
         ssize_t r = file->f_ops->f_read(file, &c, 1, -1);
         if (r == -1)
@@ -14195,7 +14338,25 @@ FUNCTION_DEFINE0(int, getchar) {
 // EBADF where an errno is due -- instead of handing NULL to libc.
 
 FUNCTION_DEFINE2(int, ungetc, int, c, FILE *, stream) {
-    // TODO support for file->f_ops
+    // A stream read through f_ops keeps one character of its own (all that
+    // POSIX guarantees); libc's FILE under it is never read.
+    tvm_sig_enter();
+    struct file *file = file_for_task_fp(current, stream);
+    if (file && file->f_ops && file->f_ops->f_read) {
+        struct file_stream *ufs = file_stream_fp(stream);
+        int ret = EOF;
+        if (c != EOF && !ufs->fs_ungetc) {
+            ufs->fs_ungetc = (unsigned char)c + 1;
+            ret = (unsigned char)c;
+        }
+        file_unlock(file, 1);
+        tvm_sig_leave();
+        return ret;
+    }
+    if (file)
+        file_unlock(file, 1);
+    tvm_sig_leave();
+
     FILE *fp = real_fp(stream);
     if (!fp) {
         errno = EBADF;
@@ -16452,6 +16613,120 @@ FUNCTION_DEFINE2(int, listen, int, sockfd, int,  backlog) {
     return CURRENT_RFD(sockfd, listen(__rfd, backlog));
 }
 
+/*
+ * sendfile(2): both its descriptors are the program's. They went to the host
+ * as they were. libuv copies files with it (node's fs.copyFile) and falls
+ * back to read/write when the destination is no socket (ENOTSOCK on
+ * Darwin); the host found a socket of its own under that number instead and
+ * failed with ENOTSUP, which libuv does not fall back from.
+ */
+#if TARGET_OS_IPHONE
+/*
+ * iOS has no sendfile system call: the libSystem stub is there, the kernel
+ * answers it with ENOSYS and a SIGSYS, which killed the program (Claude
+ * Code's first screen, through node's libuv; libuv falls back to read/write
+ * on ENOTSOCK, not on ENOSYS). Done here as XNU does it: the headers, then
+ * the file from offset until *len bytes in all (headers counted) or its end
+ * (*len 0), then the trailers; *len comes back as the bytes sent, also when
+ * a non-blocking socket took only part of them (EAGAIN).
+ */
+static int sendfile_write(int s, const void *buf, size_t n, off_t *sent)
+{
+    const char *p = buf;
+    while (n) {
+        ssize_t w = write(s, p, n);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        *sent += w;
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int sendfile_iov(int s, const struct iovec *iov, int cnt, off_t *sent)
+{
+    for (int i = 0; iov && i < cnt; i++)
+        if (sendfile_write(s, iov[i].iov_base, iov[i].iov_len, sent))
+            return -1;
+    return 0;
+}
+
+static int host_sendfile(int fd, int s, off_t offset, off_t *len, struct sf_hdtr *hdtr)
+{
+    off_t want = len ? *len : 0, sent = 0;
+    int r = -1;
+    char *buf = NULL;
+
+    if (offset < 0) {
+        errno = EINVAL;
+        goto out;
+    }
+    if (hdtr && sendfile_iov(s, hdtr->headers, hdtr->hdr_cnt, &sent))
+        goto out;
+
+    size_t bufsz = 64 * 1024;
+    if (!(buf = kalloc(bufsz))) {
+        errno = ENOMEM;
+        goto out;
+    }
+    for (off_t off = offset; !want || sent < want;) {
+        size_t n = bufsz;
+        if (want && (off_t)n > want - sent)
+            n = (size_t)(want - sent);
+        ssize_t got = pread(fd, buf, n, off);
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            goto out;
+        }
+        if (got == 0)
+            break;
+        off_t before = sent;
+        if (sendfile_write(s, buf, (size_t)got, &sent))
+            goto out;
+        off += sent - before;
+    }
+
+    if (hdtr && sendfile_iov(s, hdtr->trailers, hdtr->trl_cnt, &sent))
+        goto out;
+    r = 0;
+out:
+    if (buf)
+        kfree(buf);
+    if (len)
+        *len = sent;
+    return r;
+}
+#endif
+
+#if defined(__APPLE__)
+FUNCTION_DEFINE6(int, sendfile, int, fd, int, s, off_t, offset, off_t *, len, struct sf_hdtr *, hdtr, int, flags) {
+#if TARGET_OS_IPHONE
+    (void)flags;
+    return CURRENT_RFD(fd, ({
+        int __in = __rfd;
+        CURRENT_RFD(s, host_sendfile(__in, __rfd, offset, len, hdtr));
+    }));
+#else
+    return CURRENT_RFD(fd, ({
+        int __in = __rfd;
+        CURRENT_RFD(s, sendfile(__in, __rfd, offset, len, hdtr, flags));
+    }));
+#endif
+}
+#elif defined(__linux__)
+FUNCTION_DEFINE4(ssize_t, sendfile, int, out_fd, int, in_fd, off_t *, offset, size_t, count) {
+    return CURRENT_RFD(out_fd, ({
+        int __out = __rfd;
+        CURRENT_RFD(in_fd, sendfile(__out, __rfd, offset, count));
+    }));
+}
+#endif
+
 FUNCTION_DEFINE3(int, connect, int, sockfd, const struct sockaddr *, addr, socklen_t, addrlen) {
     return CURRENT_RFD(sockfd, connect(__rfd, addr, addrlen));
 }
@@ -16581,6 +16856,14 @@ FUNCTION_DEFINE4(int, socketpair, int, domain, int, type, int, protocol, int *, 
 
 FUNCTION_DEFINE_VA2(int, ioctl, int, fd, unsigned long, request) {
     void* arg = va_arg(__ap, void*);
+#if defined(FIOCLEX) && defined(FIONCLEX)
+    // Close-on-exec belongs to the descriptor, whatever the file: the kernel
+    // does FIOCLEX/FIONCLEX itself for every file type, and Python sets it
+    // this way on each file it opens. TVM keeps it where fcntl(F_SETFD) does.
+    if (request == FIOCLEX || request == FIONCLEX)
+        return VMCALL(fcntl, fd, F_SETFD, request == FIOCLEX ? FD_CLOEXEC : 0);
+#endif
+
     tvm_sig_enter();
     struct file *file = file_for_task(current, fd);
     if (!file) {
@@ -20010,7 +20293,11 @@ FUNCTION_DEFINE6(void *, mmap, void *, addr, size_t, length, int, prot, int, fla
     
     tvm_sig_enter();
 
-    if (fd >= 0) {
+    // An anonymous mapping's fd is no descriptor: -1, or on Darwin the
+    // mapping's VM tag (VM_MAKE_TAG, the tag in the top byte), which the
+    // host takes as given. JavaScriptCore tags its memory so (tag 53, a
+    // positive fd), and mapping it failed with EBADF.
+    if (fd >= 0 && !(flags & MAP_ANON)) {
         file = file_for_task(current, fd);
         if (!file) {
             tvm_sig_leave();
@@ -20023,7 +20310,7 @@ FUNCTION_DEFINE6(void *, mmap, void *, addr, size_t, length, int, prot, int, fla
     if (!file || !file->f_ops || !file->f_ops->f_mmap) {
         if (file)
             file_unlock(file, 0);
-        ret = mmap(addr, length, prot, flags, (file ? file->f_rfd : -1), offset);
+        ret = mmap(addr, length, prot, flags, (file ? file->f_rfd : ((flags & MAP_ANON) ? fd : -1)), offset);
 #ifdef TRACE_MMAP
         INFO("mmap %p-%p (mmap)", ret, (uintptr_t)ret + length);
 #endif
@@ -20433,10 +20720,112 @@ static int qsort_compar_emulator(const void *a, const void *b)
     return (int)ret;
 }
 
+/*
+ * pthread_once(3): the host calls the init routine itself, natively, which
+ * for an emulated program is a jump into code mapped without execute
+ * permission (SIGBUS in its first constructor; seen with a node binary that
+ * Claude Code found on the host's PATH). The routine is called as the
+ * program's (emulator_call) from a trampoline; one routine may run another
+ * pthread_once, hence the save and restore.
+ */
+static void once_routine_emulator(void)
+{
+    if (0 != emulator_call(NULL, (uint64_t)once_routine, 0, 0, 0, 0, 0, 0))
+        VMCALL(err, 1, "emulator_call(pthread_once routine)");
+}
+
+typedef void (*once_routine_t)(void);
+
+FUNCTION_DEFINE2(int, pthread_once, pthread_once_t *, once, once_routine_t, routine) {
+    void (*saved)(void) = once_routine;
+    once_routine = routine;
+    int r = pthread_once(once, once_routine_emulator);
+    once_routine = saved;
+    return r;
+}
+
 FUNCTION_DEFINE_VOID4(qsort, void *, base, size_t, nel, size_t, width, compar_t, compar) {
     qsort_compar = compar;
     qsort(base, nel, width, qsort_compar_emulator);
     qsort_compar = NULL;
+}
+
+/*
+ * scandir(3). The host's read the directory itself, by the program's path
+ * (the host's view, not the VM's), and returned entries from the host's
+ * malloc, which the program then gave to the interposed free(): an abort
+ * ("rmem_arena_free: invalid pointer"). libuv lists every directory so
+ * (uv_fs_scandir, node's fs.readdir). Read through the interposed
+ * opendir/readdir here, entries from the task's heap; select() and compar()
+ * are the program's, called as such (emulator_call, the qsort trampoline).
+ */
+typedef int (*scandir_sel_t)(const struct dirent *);
+typedef int (*scandir_cmp_t)(const struct dirent **, const struct dirent **);
+
+FUNCTION_DEFINE4(int, scandir, const char *, dirname, struct dirent ***, namelist,
+                 scandir_sel_t, select, scandir_cmp_t, compar) {
+    DIR *d = VMCALL(opendir, dirname);
+    if (!d)
+        return -1;
+    struct dirent **list = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *de;
+    int err = 0;
+    for (;;) {
+        // readdir's own errno: the program's select (or a handler) may
+        // leave one behind for an entry it took
+        errno = 0;
+        if (!(de = VMCALL(readdir, d))) {
+            err = errno;
+            break;
+        }
+        if (select) {
+            uint64_t keep;
+            if (0 != emulator_call(&keep, (uint64_t)select, (uint64_t)de, 0, 0, 0, 0, 0))
+                VMCALL(abort);
+            if (!(int)keep)
+                continue;
+        }
+        size_t namelen = strlen(de->d_name);
+        size_t size = offsetof(struct dirent, d_name) + namelen + 1;
+        if (size < sizeof(struct dirent) - sizeof(de->d_name) + 1)
+            size = sizeof(struct dirent) - sizeof(de->d_name) + 1;
+        struct dirent *copy = VMCALL(malloc, size);
+        if (!copy) {
+            err = ENOMEM;
+            break;
+        }
+        memcpy(copy, de, offsetof(struct dirent, d_name));
+        memcpy(copy->d_name, de->d_name, namelen + 1);
+        if (n == cap) {
+            size_t ncap = cap ? cap * 2 : 32;
+            struct dirent **nl = VMCALL(realloc, list, ncap * sizeof(*nl));
+            if (!nl) {
+                VMCALL(free, copy);
+                err = ENOMEM;
+                break;
+            }
+            list = nl;
+            cap = ncap;
+        }
+        list[n++] = copy;
+    }
+    VMCALL(closedir, d);
+    if (err) {
+        while (n)
+            VMCALL(free, list[--n]);
+        VMCALL(free, list);
+        errno = err;
+        return -1;
+    }
+    if (compar && n > 1) {
+        compar_t saved = qsort_compar;
+        qsort_compar = (compar_t)compar;
+        qsort(list, n, sizeof(*list), qsort_compar_emulator);
+        qsort_compar = saved;
+    }
+    *namelist = list;
+    return (int)n;
 }
 
 static void *vtimer_thread_entry(void *_arg)
