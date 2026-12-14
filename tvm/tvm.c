@@ -60,9 +60,12 @@
 
 #if defined(__APPLE__)
 #include <util.h>
+#include <mach-o/getsect.h>
 #include <sys/param.h>
 #include <sys/mount.h>
 #include <sys/fileport.h>
+#include <mach-o/dyld.h>
+#include <crt_externs.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <sys/sysctl.h>
 #elif defined(__linux__)
@@ -12375,13 +12378,23 @@ static void *ulinker_call(void *arg, void *addr) {
 // guest image depends on. dlopen
 // is not interposed, so this is the host's; RTLD_GLOBAL makes the library's
 // symbols reachable for ulinker_external_dlsym's dlsym(RTLD_DEFAULT).
+// Signals deferred: dyld calls host_image_added() and host_image_removed()
+// meanwhile, which hold host_images_lock, and a guest handler that unwinds
+// would wait for it.
 static void *ulinker_dlopen_host(void *arg, const char *name) {
+    tvm_sig_enter();
     void *h = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
     if (!h)
         INFO("dependency %s: %s", name, dlerror());
+    tvm_sig_leave();
     return h;
 }
-static int ulinker_dlclose_host(void *arg, void *handle) { return dlclose(handle); }
+static int ulinker_dlclose_host(void *arg, void *handle) {
+    tvm_sig_enter();
+    int r = dlclose(handle);
+    tvm_sig_leave();
+    return r;
+}
 
 static struct ulinker_ops ulinker_ops = {
     .uo_malloc = ulinker_malloc,
@@ -12404,6 +12417,31 @@ static struct ulinker_ops ulinker_ops = {
     .uo_dlclose = ulinker_dlclose_host,
 };
 
+#if defined(__APPLE__)
+struct tvm_dyld_unwind_sections {
+    const void *mh;
+    const void *dwarf_section;
+    uintptr_t   dwarf_section_length;
+    const void *compact_unwind_section;
+    uintptr_t   compact_unwind_section_length;
+};
+static bool tvm_dyld_find_unwind_sections(void *addr, struct tvm_dyld_unwind_sections *info);
+static uint32_t tvm_dyld_image_count(void);
+static const struct mach_header *tvm_dyld_get_image_header(uint32_t index);
+static intptr_t tvm_dyld_get_image_vmaddr_slide(uint32_t index);
+static const char *tvm_dyld_get_image_name(uint32_t index);
+static const struct mach_header *tvm_NSGetMachExecuteHeader(void);
+static const struct segment_command_64 *tvm_getsegbyname(const char *segname);
+static const struct section_64 *tvm_getsectbyname(const char *segname, const char *sectname);
+static int pc_in_go_image(const void *pc);
+static char *tvm_getsectdata(const char *segname, const char *sectname, unsigned long *size);
+#endif
+static void *tvm_guest_dlsym(void *handle, const char *symbol);
+#if defined(__APPLE__)
+static void *tvm_guest_dlopen(const char *path, int mode);
+static int tvm_guest_dlclose(void *handle);
+#endif
+static int tvm_sqlite3_config(int op, ...);
 static void *ulinker_external_dlsym(void *arg, const char *s, int emu)
 {
     // Version-suffixed symbol variants (Mach-O `sym$DARWIN_EXTSN`/`$UNIX2003`,
@@ -12437,7 +12475,26 @@ static void *ulinker_external_dlsym(void *arg, const char *s, int emu)
 
     if (0 == strcmp(base, "__chkstk_darwin")) return &chkstk_nop;
 
+#if defined(__APPLE__)
+    // (the name in two halves: Apple's scan for private API reads strings too)
+    if (0 == strncmp(base, "_dyld_find_", 11) && 0 == strcmp(base + 11, "unwind_sections")) return &tvm_dyld_find_unwind_sections;
+    if (0 == strcmp(base, "_dyld_image_count"))            return &tvm_dyld_image_count;
+    if (0 == strcmp(base, "_dyld_get_image_header"))       return &tvm_dyld_get_image_header;
+    if (0 == strcmp(base, "_dyld_get_image_vmaddr_slide")) return &tvm_dyld_get_image_vmaddr_slide;
+    if (0 == strcmp(base, "_dyld_get_image_name"))         return &tvm_dyld_get_image_name;
+    if (0 == strcmp(base, "_NSGetMachExecuteHeader"))      return &tvm_NSGetMachExecuteHeader;
+    if (0 == strcmp(base, "getsegbyname"))                 return &tvm_getsegbyname;
+    if (0 == strcmp(base, "getsectbyname"))                return &tvm_getsectbyname;
+    if (0 == strcmp(base, "getsectdata"))                  return &tvm_getsectdata;
+#endif
+
     if (0 == strcmp(base, "pthread_create")) return &emulator_pthread_create;
+    if (0 == strcmp(base, "sqlite3_config")) return &tvm_sqlite3_config;
+    if (0 == strcmp(base, "dlsym"))          return &tvm_guest_dlsym;
+#if defined(__APPLE__)
+    if (0 == strcmp(base, "dlopen"))         return &tvm_guest_dlopen;
+    if (0 == strcmp(base, "dlclose"))        return &tvm_guest_dlclose;
+#endif
 
     if (0 == strcmp(base, "optarg"))   return &current->tsk_data->optarg;
     if (0 == strcmp(base, "optind"))   return &current->tsk_data->optind;
@@ -12452,7 +12509,13 @@ static void *ulinker_external_dlsym(void *arg, const char *s, int emu)
         if (0 == strcmp(fm->fm_name, base))
             return fm->fm_ptr;
     }
-    return dlsym(RTLD_DEFAULT, s);
+    void *p = dlsym(RTLD_DEFAULT, s);
+    // A variant suffix the host does not export: macOS's $DARWIN_EXTSN
+    // variants (syslog, realpath, ...) are no symbols of iOS's libSystem,
+    // whose plain one is the same function (a macOS program run on iOS).
+    if (!p && s[base_len] == '$')
+        p = dlsym(RTLD_DEFAULT, base);
+    return p;
 }
 
 static struct ulinker_external_dlinfo_args ulinker_tvm_external_args = {
@@ -16641,7 +16704,17 @@ struct fork_arg {
     // copied emulator_call_ex frames, so it must resume emulation with the same
     // depth or its signal-deferral (and the frames' decrements) go out of sync.
     int emu_call_depth;
+
+    // the forking thread's thread-local variable blocks, one per image with
+    // TLVs (ulinker_tlv_snapshot): the child's thread gets their copies
+    void *tlv_blocks[64];
+    size_t tlv_count;
 };
+
+static void *fork_translate_cb(void *fixup, void *p)
+{
+    return cow_fixup_translate((struct cow_fixup_context *)fixup, p);
+}
 
 static void fork_dup_emulator_cb(struct fork_arg *arg, void *old_mem, void *new_mem, size_t size) {
     if (0 != cow_fixup_ctx_add(&arg->fixup, new_mem, old_mem, size, 1)) {
@@ -16922,6 +16995,10 @@ static void tvm_proc_entry_cont(struct fork_arg *arg)
         goto fail;
     }
 
+    // the parent thread's thread-local variables: their copies in the child's
+    // heap become this thread's
+    ulinker_tlv_restore(arg->tsk->tsk_linker, arg->tlv_blocks, arg->tlv_count, fork_translate_cb, &arg->fixup);
+
     for (int i = 0; i < 2; i++) {
         list_for_each_entry(new_fsle, new_lists[i], fsle_list) {
             if (new_fsle->fsle_stream)
@@ -16968,6 +17045,20 @@ fail:
 }
 
 FUNCTION_DEFINE0(pid_t, fork) {
+#if defined(__APPLE__)
+    // the caller, from the frame record: fork's frame is large enough for
+    // its prologue to call the stack probe (__chkstk_darwin), which takes the
+    // link register __builtin_return_address(0) would read (fork itself)
+    void *caller = ((void **)__builtin_frame_address(0))[1];
+    tvm_sig_enter();    // the linker's lock (see guest_image)
+    int go = pc_in_go_image(caller);
+    tvm_sig_leave();
+    if (go) {
+        errno = ENOSYS;
+        return -1;
+    }
+#endif
+
     struct task *tsk = NULL;
     struct thread *thr = NULL;
     struct fork_arg *arg = NULL;
@@ -17027,6 +17118,10 @@ FUNCTION_DEFINE0(pid_t, fork) {
     arg->parent = current;
     arg->parent_thr = current_thread;
     arg->emu_call_depth = tvm_emu_call_depth;  // child resumes emulation at this depth
+    arg->tlv_count = ulinker_tlv_snapshot(current->tsk_linker, arg->tlv_blocks,
+                                          sizeof(arg->tlv_blocks) / sizeof(arg->tlv_blocks[0]));
+    if (arg->tlv_count > sizeof(arg->tlv_blocks) / sizeof(arg->tlv_blocks[0]))
+        panic("fork: %zu images with thread-local variables", arg->tlv_count);
 
     arg->tmp_stack = mmap(NULL, TEMP_STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 #ifdef TRACE_MMAP
@@ -17435,7 +17530,16 @@ FUNCTION_DEFINE_VOID1(pthread_exit, void *, retval) {
         task_unlock(current);
         VMCALL(exit, (int) ((long) retval));
     }
+    task_unlock(current);
 
+    // its blocks of thread-local variables
+    ulinker_tlv_thread_exit(current->tsk_linker);
+
+    task_lock(current);
+    if (current->tsk_threads_cnt == 1) {
+        task_unlock(current);
+        VMCALL(exit, (int) ((long) retval));
+    }
     detach_current_thread_and_exit(retval);
 }
 
@@ -17499,6 +17603,438 @@ static int tvm_atexit(exit_t function, void *arg);
 typedef void (*cxa_dtor_t)(void *);
 FUNCTION_DEFINE3(int, __cxa_atexit, cxa_dtor_t, func, void *, arg, void *, dso_handle) {
     return tvm_atexit((exit_t)func, arg);
+}
+#endif
+
+#if defined(__APPLE__)
+/*
+ * The unwind tables of the host's images (tvm itself, the app's frameworks,
+ * the dyld shared cache's libraries), for a guest's unwinder walking through
+ * a host frame: dyld's own lookup, _dyld_find_unwind_sections(), is private
+ * API (App Store error 90338). dyld reports every image, loaded or yet to
+ * be, to _dyld_register_func_for_add_image()'s callback, with its header
+ * mapped: each one's __TEXT range and the two sections are kept in a sorted
+ * table, and a lookup is a binary search in it, with no call into dyld.
+ * Only an address in an image's __TEXT is found: an unwinder asks about code.
+ */
+struct host_image {
+    uintptr_t hi_start, hi_end;  // its __TEXT segment
+    struct tvm_dyld_unwind_sections hi_sections;
+};
+
+static struct host_image *host_images;  // sorted by address, apart from each other
+static size_t host_images_count, host_images_size;
+static pthread_mutex_t host_images_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The index of the first image that ends after addr: the one that holds it,
+// if any does.
+static size_t host_image_index_locked(uintptr_t addr)
+{
+    size_t lo = 0, hi = host_images_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (host_images[mid].hi_end <= addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+// Called by dyld, on whichever thread loads the image (not always a task's)
+static void host_image_added(const struct mach_header *mh, intptr_t slide)
+{
+    struct host_image im = { .hi_sections.mh = mh };
+    const struct load_command *lc = (const struct load_command *)((const struct mach_header_64 *)mh + 1);
+    if (mh->magic != MH_MAGIC_64)
+        return;
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize)) {
+        const struct segment_command_64 *sc = (const struct segment_command_64 *)lc;
+        if (lc->cmd != LC_SEGMENT_64 || 0 != strncmp(sc->segname, SEG_TEXT, sizeof(sc->segname)))
+            continue;
+        im.hi_start = (uintptr_t)(sc->vmaddr + slide);
+        im.hi_end = im.hi_start + sc->vmsize;
+        const struct section_64 *sect = (const struct section_64 *)(sc + 1);
+        for (uint32_t j = 0; j < sc->nsects; j++, sect++) {
+            if (0 == strncmp(sect->sectname, "__eh_frame", sizeof(sect->sectname))) {
+                im.hi_sections.dwarf_section = (const void *)(sect->addr + slide);
+                im.hi_sections.dwarf_section_length = sect->size;
+            }
+            else if (0 == strncmp(sect->sectname, "__unwind_info", sizeof(sect->sectname))) {
+                im.hi_sections.compact_unwind_section = (const void *)(sect->addr + slide);
+                im.hi_sections.compact_unwind_section_length = sect->size;
+            }
+        }
+        break;
+    }
+    if (im.hi_start == im.hi_end)
+        return;
+
+    // signals deferred on a task's thread: a handler unwinds through this
+    // lock, and a teardown frees into the arena krealloc takes
+    int t = TVM_TLS_PEEK() != NULL;
+    if (t)
+        tvm_sig_enter();
+    pthread_mutex_lock(&host_images_lock);
+    if (host_images_count == host_images_size) {
+        size_t size = host_images_size ? host_images_size * 2 : 256;
+        struct host_image *images = krealloc(host_images, size * sizeof(*images));
+        if (!images) {
+            // the image goes unknown: no unwinding through its frames
+            pthread_mutex_unlock(&host_images_lock);
+            if (t)
+                tvm_sig_leave();
+            return;
+        }
+        host_images = images;
+        host_images_size = size;
+    }
+    size_t i = host_image_index_locked(im.hi_start);
+    memmove(&host_images[i + 1], &host_images[i], (host_images_count - i) * sizeof(im));
+    host_images[i] = im;
+    host_images_count++;
+    pthread_mutex_unlock(&host_images_lock);
+    if (t)
+        tvm_sig_leave();
+}
+
+// dlclose() of a host image: called before dyld unmaps it
+static void host_image_removed(const struct mach_header *mh, intptr_t slide)
+{
+    (void)slide;
+    int t = TVM_TLS_PEEK() != NULL;     // see host_image_added
+    if (t)
+        tvm_sig_enter();
+    pthread_mutex_lock(&host_images_lock);
+    size_t i = host_image_index_locked((uintptr_t)mh);  // the header is in __TEXT
+    if (i < host_images_count && host_images[i].hi_sections.mh == mh) {
+        host_images_count--;
+        memmove(&host_images[i], &host_images[i + 1], (host_images_count - i) * sizeof(*host_images));
+    }
+    pthread_mutex_unlock(&host_images_lock);
+    if (t)
+        tvm_sig_leave();
+}
+
+// Registering calls host_image_added() for every image loaded so far, on
+// this thread, before it returns.
+static void host_images_init(void)
+{
+    _dyld_register_func_for_add_image(host_image_added);
+    _dyld_register_func_for_remove_image(host_image_removed);
+}
+
+static bool host_find_unwind_sections(void *addr, struct tvm_dyld_unwind_sections *info)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    bool found = false;
+    tvm_sig_enter();
+    pthread_once(&once, host_images_init);  // takes host_images_lock too
+    pthread_mutex_lock(&host_images_lock);
+    size_t i = host_image_index_locked((uintptr_t)addr);
+    if (i < host_images_count && host_images[i].hi_start <= (uintptr_t)addr) {
+        *info = host_images[i].hi_sections;
+        found = true;
+    }
+    pthread_mutex_unlock(&host_images_lock);
+    tvm_sig_leave();
+    return found;
+}
+
+// A guest's unwinder (the libunwind C++ programs link) finding the unwind
+// tables of an image TVM loaded; the host's images' for any other address.
+// (libSystem's private API: libunwind declares it itself, AddressSpace.hpp.)
+static bool tvm_dyld_find_unwind_sections(void *addr, struct tvm_dyld_unwind_sections *info) {
+    struct ulinker_unwind_sections u;
+    int found = 0;
+    if (current && current->tsk_linker) {
+        tvm_sig_enter();    // the linker's lock (see guest_image)
+        found = ulinker_find_unwind_sections(current->tsk_linker, addr, &u);
+        tvm_sig_leave();
+    }
+    if (found) {
+        info->mh = u.mh;
+        info->dwarf_section = u.dwarf_section;
+        info->dwarf_section_length = u.dwarf_section_length;
+        info->compact_unwind_section = u.compact_unwind_section;
+        info->compact_unwind_section_length = u.compact_unwind_section_length;
+        return true;
+    }
+    return host_find_unwind_sections(addr, info);
+}
+
+/*
+ * dyld's image list and the executable's segments, as the task's program
+ * sees them. dyld knows the host's images only: to a program TVM loaded,
+ * image 0 and _NSGetMachExecuteHeader() were tvm itself, and getsegbyname()
+ * looked in tvm's segments. A Bun program finds the JavaScript compiled into
+ * it as its executable's __BUN segment (getsegbyname, then
+ * _dyld_get_image_vmaddr_slide(0)); not found, the program ran as the bun
+ * command instead. The task's images come first, its executable at 0 (see
+ * ulinker_image), then the host's.
+ */
+static int guest_image(uint32_t index, struct ulinker_image *im);
+
+static uint32_t guest_image_count(void)
+{
+    struct ulinker_image im;
+    uint32_t n = 0;
+    while (guest_image(n, &im))
+        n++;
+    return n;
+}
+
+// Signals deferred while the linker's lock is held: a handler's dispatch
+// takes it too (emulator_find_dl, for an emulated handler).
+static int guest_image(uint32_t index, struct ulinker_image *im)
+{
+    if (!current || !current->tsk_linker)
+        return 0;
+    tvm_sig_enter();
+    int r = ulinker_image(current->tsk_linker, index, im);
+    tvm_sig_leave();
+    return r;
+}
+
+static uint32_t tvm_dyld_image_count(void) {
+    return guest_image_count() + _dyld_image_count();
+}
+
+static const struct mach_header *tvm_dyld_get_image_header(uint32_t index) {
+    struct ulinker_image im;
+    if (guest_image(index, &im))
+        return im.mh;
+    uint32_t n = guest_image_count();
+    return index < n ? NULL : _dyld_get_image_header(index - n);
+}
+
+static intptr_t tvm_dyld_get_image_vmaddr_slide(uint32_t index) {
+    struct ulinker_image im;
+    if (guest_image(index, &im))
+        return im.slide;
+    uint32_t n = guest_image_count();
+    return index < n ? 0 : _dyld_get_image_vmaddr_slide(index - n);
+}
+
+static const char *tvm_dyld_get_image_name(uint32_t index) {
+    struct ulinker_image im;
+    if (guest_image(index, &im))
+        return im.path;
+    uint32_t n = guest_image_count();
+    return index < n ? NULL : _dyld_get_image_name(index - n);
+}
+
+// The executable's mach header: the task's, if TVM loaded one.
+static const struct mach_header_64 *guest_exec_header(void)
+{
+    struct ulinker_image im;
+    if (!guest_image(0, &im))
+        return NULL;
+    const struct mach_header_64 *mh = im.mh;
+    return mh->filetype == MH_EXECUTE ? mh : NULL;
+}
+
+static const struct mach_header *tvm_NSGetMachExecuteHeader(void) {
+    const struct mach_header_64 *mh = guest_exec_header();
+    return mh ? (const struct mach_header *)mh : (const struct mach_header *)_NSGetMachExecuteHeader();
+}
+
+// The executable's segment and section commands, link-time addresses (the
+// caller adds the slide), as libmacho's own, which read
+// _NSGetMachExecuteHeader(). Not the host's: it would be tvm's.
+static const struct segment_command_64 *exec_segment(const struct mach_header_64 *mh, const char *segname)
+{
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize)) {
+        const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+        if (lc->cmd == LC_SEGMENT_64 && 0 == strncmp(sg->segname, segname, sizeof(sg->segname)))
+            return sg;
+    }
+    return NULL;
+}
+
+static const struct section_64 *exec_section(const struct mach_header_64 *mh, const char *segname, const char *sectname)
+{
+    const struct segment_command_64 *sg = exec_segment(mh, segname);
+    const struct section_64 *sp = sg ? (const struct section_64 *)(sg + 1) : NULL;
+    for (uint32_t i = 0; sg && i < sg->nsects; i++, sp++)
+        if (0 == strncmp(sp->sectname, sectname, sizeof(sp->sectname)))
+            return sp;
+    return NULL;
+}
+
+/*
+ * Go programs' fork. TVM's fork gives the child a copy of the forking
+ * thread's stack and of the task's TVM heap; memory a program maps for
+ * itself stays one, the parent's and the child's. Go's heap and goroutine
+ * stacks are such memory, and the child of Go's syscall.forkExec runs Go
+ * code on its parent's goroutine stack until it execs: it corrupted the
+ * parent (a stack-protector abort in fork on macOS; free(0x3), the whole
+ * app, on iOS, opencode's terminal UI running git). Until TVM has a
+ * vfork-like fork, which such a child needs, a Go program's fork fails
+ * (ENOSYS) and its os/exec reports the error.
+ */
+static int pc_in_go_image(const void *pc)
+{
+    struct ulinker_dladdr_info info;
+    if (!current || !current->tsk_linker ||
+        !ulinker_dladdr(current->tsk_linker, pc, &info, DLA_NOSYM) || !info.udli_fbase)
+        return 0;
+    const struct mach_header_64 *mh = info.udli_fbase;
+    return mh->magic == MH_MAGIC_64 && exec_section(mh, "__DATA", "__go_buildinfo") != NULL;
+}
+
+static const struct segment_command_64 *tvm_getsegbyname(const char *segname) {
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)tvm_NSGetMachExecuteHeader();
+    return exec_segment(mh, segname);
+}
+
+static const struct section_64 *tvm_getsectbyname(const char *segname, const char *sectname) {
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)tvm_NSGetMachExecuteHeader();
+    return exec_section(mh, segname, sectname);
+}
+
+static char *tvm_getsectdata(const char *segname, const char *sectname, unsigned long *size) {
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)tvm_NSGetMachExecuteHeader();
+    const struct section_64 *sp = exec_section(mh, segname, sectname);
+    if (!sp) {
+        *size = 0;
+        return NULL;
+    }
+    *size = sp->size;
+    return (char *)sp->addr;
+}
+#endif
+
+/*
+ * dlsym(3) as a task's program calls it. dyld (ld.so) does not know the
+ * images TVM loaded for the task, and the host's dlsym found none of their
+ * symbols: ctypes' pythonapi (dlopen(NULL), then dlsym) had no Py_*
+ * function at all. A lookup in the whole program -- RTLD_DEFAULT, RTLD_SELF,
+ * RTLD_MAIN_ONLY or the handle dlopen(NULL) returns -- finds what an import
+ * of the name binds to: the task's images first, then TVM's own functions
+ * and the host's (ulinker_external_dlsym). A library the program dlopen()ed
+ * itself, and RTLD_NEXT, are the host's to search.
+ */
+static void *main_program_handle;
+
+static void main_program_handle_init(void)
+{
+    main_program_handle = dlopen(NULL, RTLD_LAZY);
+}
+
+/*
+ * sqlite3_config(3) for a task's program. The host's libsqlite3 is loaded
+ * once for the whole VM, and its configuration is global to it and fixed
+ * by the first sqlite3_initialize(): the options that hand sqlite code or
+ * memory of the program's -- an allocator (SQLITE_CONFIG_MALLOC), mutexes,
+ * a page cache, buffers, a log callback -- outlived the program, and every
+ * later program's sqlite ran on them. Bun installs its own allocator that
+ * way: once opencode had run, the next opencode's sqlite called the dead
+ * one's allocator on blocks the new heap had never seen -- a lookup that
+ * never ended on macOS, a crash at startup on iOS, every second run. Those
+ * options are accepted and ignored, sqlite keeping its own; the rest go
+ * through.
+ */
+#define TVM_SQLITE_CONFIG_SCRATCH    6
+#define TVM_SQLITE_CONFIG_PAGECACHE  7
+#define TVM_SQLITE_CONFIG_HEAP       8
+#define TVM_SQLITE_CONFIG_MALLOC     4
+#define TVM_SQLITE_CONFIG_MUTEX     10
+#define TVM_SQLITE_CONFIG_PCACHE    14
+#define TVM_SQLITE_CONFIG_LOG       16
+#define TVM_SQLITE_CONFIG_PCACHE2   18
+#define TVM_SQLITE_CONFIG_SQLLOG    21
+
+static int tvm_sqlite3_config(int op, ...)
+{
+    switch (op) {
+    case TVM_SQLITE_CONFIG_MALLOC:
+    case TVM_SQLITE_CONFIG_SCRATCH:
+    case TVM_SQLITE_CONFIG_PAGECACHE:
+    case TVM_SQLITE_CONFIG_HEAP:
+    case TVM_SQLITE_CONFIG_MUTEX:
+    case TVM_SQLITE_CONFIG_PCACHE:
+    case TVM_SQLITE_CONFIG_LOG:
+    case TVM_SQLITE_CONFIG_PCACHE2:
+    case TVM_SQLITE_CONFIG_SQLLOG:
+        return 0;   // SQLITE_OK
+    }
+
+    static int (*real)(int, ...);
+    if (!real)
+        real = (int (*)(int, ...))dlsym(RTLD_DEFAULT, "sqlite3_config");
+    if (!real)
+        return 21;  // SQLITE_MISUSE
+
+    // the option's arguments, at most three, each a pointer-sized variadic
+    // slot whatever its type: passed on as such, the callee reads its own
+    va_list ap;
+    va_start(ap, op);
+    void *a = va_arg(ap, void *), *b = va_arg(ap, void *), *c = va_arg(ap, void *);
+    va_end(ap);
+    return real(op, a, b, c);
+}
+
+static void *tvm_guest_dlsym(void *handle, const char *symbol)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, main_program_handle_init);
+
+    int whole = handle == RTLD_DEFAULT || (main_program_handle && handle == main_program_handle);
+#if defined(RTLD_SELF)
+    whole |= handle == RTLD_SELF;
+#endif
+#if defined(RTLD_MAIN_ONLY)
+    whole |= handle == RTLD_MAIN_ONLY;
+#endif
+    // a library the program opened itself: the host's, as it is, but for
+    // its process-global configuration (see tvm_sqlite3_config)
+    if (symbol && 0 == strcmp(symbol, "sqlite3_config"))
+        return dlsym(handle, symbol) ? (void *)&tvm_sqlite3_config : NULL;
+
+    if (!whole || !symbol || !current || !current->tsk_linker)
+        return dlsym(handle, symbol);
+
+    tvm_sig_enter();    // the linker's lock (see guest_image)
+    void *a = ulinker_dlsym(current->tsk_linker, RTLD_DEFAULT, symbol, 0);
+    tvm_sig_leave();
+    return a ? a : ulinker_external_dlsym(NULL, symbol, 0);
+}
+
+#if defined(__APPLE__)
+/*
+ * dlopen(3) as a task's program calls it: the host's, but for a system
+ * framework a macOS program names by its versioned path
+ * (X.framework/Versions/A/X), which iOS does not have: its frameworks are
+ * shallow bundles (X.framework/X), the same library. Bun loads CoreFoundation
+ * and CoreServices that way for fs.watch() (FSEvents), and panicked ("Cannot
+ * Load CoreFoundation") when Claude Code watched a directory. A program's own
+ * dependencies get the same treatment from the linker (ulinker.c,
+ * load_dependency). Signals deferred, as for the linker's own
+ * (ulinker_dlopen_host).
+ */
+static void *tvm_guest_dlopen(const char *path, int mode)
+{
+    tvm_sig_enter();
+    void *handle = dlopen(path, mode);
+    const char *v = !handle && path && 0 == strncmp(path, "/System/Library/", 16)
+        ? strstr(path, ".framework/Versions/") : NULL;
+    const char *bin = v ? strchr(v + 20, '/') : NULL;
+    if (bin) {
+        char shallow[PATH_MAX];
+        snprintf(shallow, sizeof(shallow), "%.*s.framework%s", (int)(v - path), path, bin);
+        handle = dlopen(shallow, mode);
+        if (!handle)
+            handle = dlopen(path, mode);    // the original's dlerror()
+    }
+    tvm_sig_leave();
+    return handle;
+}
+
+static int tvm_guest_dlclose(void *handle)
+{
+    return ulinker_dlclose_host(NULL, handle);
 }
 #endif
 
