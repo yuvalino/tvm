@@ -65,6 +65,8 @@
 #include <sys/fileport.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <sys/sysctl.h>
+#include <sys/clonefile.h>
+#include <copyfile.h>
 #elif defined(__linux__)
 #include <pty.h>
 #include <crypt.h>
@@ -461,6 +463,10 @@ VMDECL(write)
 // BSD's, which glibc does not declare (TVM has them on every platform)
 void __tvm_vwarnc(int, const char *, va_list);
 void __tvm_verrc(int, int, const char *, va_list);
+
+#if defined(__APPLE__)
+ssize_t __getdirentries64(int fd, void *buf, size_t bufsize, off_t *basep);  // libsystem_kernel's, undeclared
+#endif
 
 #if defined(__linux__)
 // glibc entry points that only its own headers' redirections name (fortify,
@@ -7791,11 +7797,97 @@ static ssize_t host_readlink(struct vfs_node *vn, const char *path, char *buf, s
     return readlink(path, buf, bufsiz);
 }
 
+/*
+ * A directory the host lets a program through but not open: the iOS
+ * sandbox refuses an app open(2) of the directories above its container
+ * (/private/var and on, EPERM) while every path through them works. A
+ * program that walks a path a directory descriptor at a time -- open("/"),
+ * then openat(fd, component) -- stopped there: toybox's xabspath() does, so
+ * tar extracted nothing in the app ("'x' bad symlink" for every entry), and
+ * opencode, which installs ripgrep with `tar -xzf`, took minutes and went
+ * without it. Such a directory opens as a descriptor for its path alone,
+ * as Linux's O_PATH: the *at() calls and fchdir() go by the name it records
+ * (f_pathname) as for any directory, fstat(), fchmod() and fchown() by the
+ * host path, and reading it is the sandbox's EPERM. Only for EPERM, the
+ * sandbox's answer: a directory its mode keeps from a program (EACCES) is
+ * refused as before.
+ */
+static int searchdirop_fstat(struct file *file, struct stat *st)
+{
+    return stat((const char *)file->f_data, st);
+}
+
+static int searchdirop_fchmod(struct file *file, mode_t mode)
+{
+    return chmod((const char *)file->f_data, mode);
+}
+
+static int searchdirop_fchown(struct file *file, uid_t owner, gid_t group)
+{
+    return chown((const char *)file->f_data, owner, group);
+}
+
+static int searchdirop_readdir(struct file *file, struct dirent *out)
+{
+    errno = EPERM;
+    return -1;
+}
+
+static int searchdirop_dup(struct file *oldfile, struct file *newfile)
+{
+    newfile->f_data = kstrdup((const char *)oldfile->f_data);
+    if (!newfile->f_data) {
+        errno = ENOMEM;
+        return -1;
+    }
+    return 0;
+}
+
+static void searchdirop_close(struct file *file)
+{
+    kfree(file->f_data);
+    file->f_data = NULL;
+}
+
+static struct fops searchdir_fops = {
+    .f_dup = searchdirop_dup,
+    .f_fstat = searchdirop_fstat,
+    .f_fchmod = searchdirop_fchmod,
+    .f_fchown = searchdirop_fchown,
+    .f_readdir = searchdirop_readdir,
+    .f_close = searchdirop_close,
+};
+
+static int host_searchdir_open(const char *path, int flags, struct file *out)
+{
+    struct stat st;
+    if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC)) ||
+        0 != stat(path, &st) || !S_ISDIR(st.st_mode)) {
+        errno = EPERM;
+        return -1;
+    }
+    char *hostpath = kstrdup(path);
+    if (!hostpath) {
+        errno = ENOMEM;
+        return -1;
+    }
+    int rfd = open("/", O_RDONLY | O_DIRECTORY | (flags & O_CLOEXEC));
+    if (rfd == -1) {
+        kfree(hostpath);
+        errno = EPERM;
+        return -1;
+    }
+    out->f_rfd = rfd_adopt(rfd);
+    out->f_data = hostpath;
+    out->f_ops = &searchdir_fops;
+    return 0;
+}
+
 static int host_open(struct vfs_node *vn, const char *path, int flags, mode_t mode, struct file *out)
 {
     int rfd = openat(AT_FDCWD, path, flags, mode);
     if (rfd == -1)
-        return -1;
+        return errno == EPERM ? host_searchdir_open(path, flags, out) : -1;
     out->f_rfd = rfd_adopt(rfd);
     return 0;
 }
@@ -13072,7 +13164,12 @@ FUNCTION_DEFINE1(DIR *, fdopendir, int, fd) {
     // before.
     DIR *dp = NULL;
     int ok;
-    if (file->f_ops && file->f_ops->f_readdir) {
+    if (file->f_ops == &searchdir_fops) {
+        // a directory the host does not let the program read (host_open)
+        ok = 0;
+        errno = EPERM;
+    }
+    else if (file->f_ops && file->f_ops->f_readdir) {
         struct stat st;
         ok = 0 == file->f_ops->f_fstat(file, &st) && S_ISDIR(st.st_mode);
         if (!ok)
@@ -13159,6 +13256,81 @@ FUNCTION_DEFINE1(int, dirfd, DIR *, dir) {
     struct file_stream *fs = (struct file_stream *)dir;
     return fs->fs_nfd;
 }
+
+#if defined(__APPLE__)
+/*
+ * __getdirentries64(2), the system call under Darwin's readdir(), which Bun
+ * (Claude Code) makes itself to list a directory: it reached the host with
+ * the program's descriptor number (EBADF, or another directory's entries).
+ * A host directory is read through the host descriptor; one TVM serves
+ * (f_readdir: a cpio mount) has its entries packed here as the kernel packs
+ * them, a struct dirent each, cut to its name and 8-byte aligned.
+ */
+FUNCTION_DEFINE4(ssize_t, __getdirentries64, int, fd, void *, buf, size_t, bufsize, off_t *, basep) {
+    tvm_sig_enter();
+    struct file *file = file_for_task(current, fd);
+    if (!file) {
+        tvm_sig_leave();
+        errno = EBADF;
+        return -1;
+    }
+    if (file->f_ops == &searchdir_fops) {
+        // a directory the host does not let the program read, as fdopendir
+        file_unlock(file, 1);
+        tvm_sig_leave();
+        errno = EPERM;
+        return -1;
+    }
+    if (!file->f_ops || !file->f_ops->f_readdir) {
+        int rfd = file->f_rfd;
+        file_unlock(file, 0);
+        ssize_t r = __getdirentries64(rfd, buf, bufsize, basep);
+        int err = errno;
+        file_lock(file, 0);
+        file_unlock(file, 1);
+        tvm_sig_leave();
+        errno = err;
+        return r;
+    }
+
+    size_t used = 0;
+    struct dirent de;
+    for (;;) {
+        off_t pos = file->f_ops->f_lseek ? file->f_ops->f_lseek(file, 0, SEEK_CUR) : 0;
+        memset(&de, 0, sizeof(de));
+        if (0 != file->f_ops->f_readdir(file, &de))
+            break;
+        size_t namlen = strnlen(de.d_name, sizeof(de.d_name) - 1);
+        size_t reclen = (offsetof(struct dirent, d_name) + namlen + 1 + 7) & ~(size_t)7;
+        if (used + reclen > bufsize) {
+            // no room for it: the next call returns it
+            if (file->f_ops->f_lseek)
+                (void)file->f_ops->f_lseek(file, pos, SEEK_SET);
+            if (used == 0) {
+                file_unlock(file, 1);
+                tvm_sig_leave();
+                errno = EINVAL;
+                return -1;
+            }
+            break;
+        }
+        struct dirent *out = (struct dirent *)((char *)buf + used);
+        memset(out, 0, reclen);
+        out->d_ino = de.d_ino ? de.d_ino : 1;
+        out->d_seekoff = (uint64_t)pos + 1;
+        out->d_reclen = (uint16_t)reclen;
+        out->d_namlen = (uint16_t)namlen;
+        out->d_type = de.d_type;
+        memcpy(out->d_name, de.d_name, namlen);
+        used += reclen;
+    }
+    if (basep)
+        *basep = file->f_ops->f_lseek ? file->f_ops->f_lseek(file, 0, SEEK_CUR) : 0;
+    file_unlock(file, 1);
+    tvm_sig_leave();
+    return (ssize_t)used;
+}
+#endif
 
 // rewinddir(3), telldir(3) and seekdir(3) were not interposed, so the libc
 // got the guest's DIR * -- TVM's struct file_stream -- and dereferenced it
@@ -15494,6 +15666,28 @@ FUNCTION_DEFINE_VA2(int, fcntl, int, fd, int, cmd/*, ...  arg */ ) {
     }
 #endif
 
+#ifdef F_GETPATH
+    // A directory the host does not let the program read (host_open) has
+    // "/" for its host descriptor: its path is the one it was opened by.
+    if (cmd == F_GETPATH) {
+        tvm_sig_enter();
+        struct file *file = file_for_task(current, fd);
+        if (!file) {
+            tvm_sig_leave();
+            errno = EBADF;
+            return -1;
+        }
+        if (file->f_ops == &searchdir_fops) {
+            strlcpy((char *)arg, (const char *)file->f_data, MAXPATHLEN);
+            file_unlock(file, 1);
+            tvm_sig_leave();
+            return 0;
+        }
+        file_unlock(file, 1);
+        tvm_sig_leave();
+    }
+#endif
+
     // F_DUPFD_CLOEXEC: F_DUPFD with close-on-exec set on the new descriptor
     // (Python duplicates every descriptor this way). Passed to the host it
     // returned a host descriptor number, not one of the task's.
@@ -16062,6 +16256,184 @@ FUNCTION_DEFINE4(int, renameat, int, olddirfd, const char *, oldpath, int, newdi
         return -1;
     return tvm_rename(oldpath_abs, newpath_abs);
 }
+
+#if defined(__APPLE__)
+FUNCTION_DEFINE5(int, renameatx_np, int, olddirfd, const char *, oldpath, int, newdirfd, const char *, newpath, unsigned int, flags) {
+    char oldpath_abs[PATH_MAX], newpath_abs[PATH_MAX];
+    if (!dirfd_normalize_path(olddirfd, oldpath, oldpath_abs) ||
+        !dirfd_normalize_path(newdirfd, newpath, newpath_abs))
+        return -1;
+    if (!flags)
+        return tvm_rename(oldpath_abs, newpath_abs);
+
+    // RENAME_SWAP removes neither name, RENAME_EXCL replaces nothing; the
+    // checks are rename's all the same, a swap's both ways
+    struct vfs_mut src, dst;
+    tvm_sig_enter();
+    int ret = -1;
+    if (0 == vfs_remove_path(oldpath_abs, &src) && 0 == vfs_replace_path(newpath_abs, &dst)) {
+        if (src.mount_id != dst.mount_id)
+            errno = EXDEV;
+        else
+            ret = renameatx_np(AT_FDCWD, src.path, AT_FDCWD, dst.path, flags);
+    }
+    tvm_sig_leave();
+    return ret;
+}
+
+FUNCTION_DEFINE3(int, renamex_np, const char *, oldpath, const char *, newpath, unsigned int, flags) {
+    return VMCALL(renameatx_np, AT_FDCWD, oldpath, AT_FDCWD, newpath, flags);
+}
+
+/*
+ * clonefile(2) and copyfile(3). Not interposed, so the host got the
+ * program's paths and descriptors as they were: a path of the guest's
+ * namespace (a bind, /tvm), a descriptor number of the task's table. Bun
+ * installs packages by cloning each one from its cache with
+ * clonefileat(cachefd, name, node_modules_fd, name): in the iOS app every
+ * package failed ("failed copying files from cache to destination", 27 of
+ * opencode's 28), the descriptors being nothing of the host's there. A clone
+ * is a hard link's kin: the source must be the host's and in the
+ * destination's mount, else EXDEV, on which callers copy instead.
+ */
+static int tvm_clonefile(const char *src_abs, const char *dst_abs, uint32_t flags)
+{
+    tvm_sig_enter();
+    int ret = -1;
+    struct vfs_res src;
+    struct vfs_mut m;
+    if (0 != vfs_resolve(src_abs, (flags & CLONE_NOFOLLOW) ? VR_NOFOLLOW : 0, &src))
+        goto out;
+    int host = src.vn->vn_kind == VN_HOST;
+    vn_release(src.vn);
+    if (!host) {
+        errno = EXDEV;
+        goto out;
+    }
+    if (0 != vfs_create_path(dst_abs, &m))
+        goto out;
+    if (src.mount_id != m.mount_id) {
+        errno = EXDEV;
+        goto out;
+    }
+    ret = clonefileat(AT_FDCWD, src.path, AT_FDCWD, m.path, flags);
+out:
+    tvm_sig_leave();
+    return ret;
+}
+
+FUNCTION_DEFINE3(int, clonefile, const char *, src, const char *, dst, uint32_t, flags) {
+    char src_abs[PATH_MAX], dst_abs[PATH_MAX];
+    if (!normalize_path(NULL, src, src_abs) ||
+        !normalize_path(NULL, dst, dst_abs))
+        return -1;
+    return tvm_clonefile(src_abs, dst_abs, flags);
+}
+
+FUNCTION_DEFINE5(int, clonefileat, int, src_dirfd, const char *, src, int, dst_dirfd, const char *, dst, uint32_t, flags) {
+    char src_abs[PATH_MAX], dst_abs[PATH_MAX];
+    if (!dirfd_normalize_path(src_dirfd, src, src_abs) ||
+        !dirfd_normalize_path(dst_dirfd, dst, dst_abs))
+        return -1;
+    return tvm_clonefile(src_abs, dst_abs, flags);
+}
+
+// The source by its descriptor: a host file's (one TVM serves itself is no
+// file of the host's to clone: EXDEV)
+FUNCTION_DEFINE4(int, fclonefileat, int, srcfd, int, dst_dirfd, const char *, dst, uint32_t, flags) {
+    char dst_abs[PATH_MAX];
+    if (!dirfd_normalize_path(dst_dirfd, dst, dst_abs))
+        return -1;
+    tvm_sig_enter();
+    int ret = -1;
+    struct vfs_mut m;
+    struct file *file = file_for_task(current, srcfd);
+    if (!file)
+        errno = EBADF;
+    else if (file->f_ops)
+        errno = EXDEV;
+    else if (0 == vfs_create_path(dst_abs, &m)) {
+        int rfd = file->f_rfd;
+        file_unlock(file, 0);
+        ret = fclonefileat(rfd, AT_FDCWD, m.path, flags);
+        file_lock(file, 0);
+    }
+    if (file)
+        file_unlock(file, 1);
+    tvm_sig_leave();
+    return ret;
+}
+
+// copyfile(3) by the host paths of both names: a source TVM serves itself
+// (a cpio entry) has none (ENOTSUP)
+FUNCTION_DEFINE4(int, copyfile, const char *, from, const char *, to, copyfile_state_t, state, copyfile_flags_t, flags) {
+    char from_abs[PATH_MAX], to_abs[PATH_MAX];
+    if (!normalize_path(NULL, from, from_abs) ||
+        !normalize_path(NULL, to, to_abs))
+        return -1;
+    tvm_sig_enter();
+    int ret = -1;
+    struct vfs_res src;
+    struct vfs_mut m;
+    if (0 != vfs_resolve(from_abs, (flags & COPYFILE_NOFOLLOW_SRC) ? VR_NOFOLLOW : 0, &src))
+        goto out;
+    int host = src.vn->vn_kind == VN_HOST;
+    vn_release(src.vn);
+    if (!host) {
+        errno = ENOTSUP;
+        goto out;
+    }
+    if (0 != vfs_create_path(to_abs, &m))
+        goto out;
+    ret = copyfile(src.path, m.path, state, flags);
+out:
+    tvm_sig_leave();
+    return ret;
+}
+
+// fcopyfile(3) between the host descriptors behind both (ENOTSUP for a file
+// TVM serves itself: a cpio entry, a tty). Each is held as WITH_RFD holds
+// one, referenced but unlocked across the call, so both may be one file.
+static struct file *fcopyfile_hold(int nfd, int *rfd)
+{
+    struct file *file = file_for_task(current, nfd);
+    if (!file) {
+        errno = EBADF;
+        return NULL;
+    }
+    if (file->f_ops) {
+        file_unlock(file, 1);
+        errno = ENOTSUP;
+        return NULL;
+    }
+    *rfd = file->f_rfd;
+    file_unlock(file, 0);
+    return file;
+}
+
+static void fcopyfile_release(struct file *file)
+{
+    file_lock(file, 0);
+    file_unlock(file, 1);
+}
+
+FUNCTION_DEFINE4(int, fcopyfile, int, from_fd, int, to_fd, copyfile_state_t, state, copyfile_flags_t, flags) {
+    tvm_sig_enter();
+    int ret = -1, from_rfd, to_rfd;
+    struct file *from = fcopyfile_hold(from_fd, &from_rfd);
+    struct file *to = from ? fcopyfile_hold(to_fd, &to_rfd) : NULL;
+    if (from && to)
+        ret = fcopyfile(from_rfd, to_rfd, state, flags);
+    int last_errno = errno;
+    if (to)
+        fcopyfile_release(to);
+    if (from)
+        fcopyfile_release(from);
+    tvm_sig_leave();
+    errno = last_errno;
+    return ret;
+}
+#endif
 
 static int tvm_unlink(const char *pathname_abs, int flags)
 {
