@@ -46,7 +46,12 @@ static void (*abort_cb)(void) = NULL;
 struct rmem_ops rops = {
     .ro_mmap = mmap,
     .ro_munmap = munmap,
+    .ro_mutex_lock = pthread_mutex_lock,
+    .ro_mutex_unlock = pthread_mutex_unlock,
 };
+
+#define LOCK(_m)   rops.ro_mutex_lock(_m)
+#define UNLOCK(_m) rops.ro_mutex_unlock(_m)
 
 static inline size_t round_up(size_t x, size_t y) { return ((x+y-1)/y)*y; }
 
@@ -447,13 +452,13 @@ static void rmem_slab_free(struct rmem_arena *ar, struct rmem_slab *sl, void *p)
 
     if (addr < (uintptr_t)sl->sl_base ||
         addr >= (uintptr_t)sl->sl_base + sl->sl_nobj * sl->sl_objsize) {
-        pthread_mutex_unlock(&ar->ar_lock);
+        UNLOCK(&ar->ar_lock);
         ABORT("invalid pointer %p", p);
     }
 
     uintptr_t off = addr - (uintptr_t)sl->sl_base;
     if (off % sl->sl_objsize != 0) {
-        pthread_mutex_unlock(&ar->ar_lock);
+        UNLOCK(&ar->ar_lock);
         ABORT("p %p objsize 0x%zx remainder 0x%zx",
               p, sl->sl_objsize, off % sl->sl_objsize);
     }
@@ -461,7 +466,7 @@ static void rmem_slab_free(struct rmem_arena *ar, struct rmem_slab *sl, void *p)
     size_t idx = off / sl->sl_objsize;
 
     if (!bitmap_test_range(sl->sl_bitmap, idx, 1)) {
-        pthread_mutex_unlock(&ar->ar_lock);
+        UNLOCK(&ar->ar_lock);
         ABORT("detected double free on %p (objsize 0x%zx)",
               p, sl->sl_objsize);
     }
@@ -519,6 +524,10 @@ int rmem_setopt(int opt, void *val)
 
     if (opt == RMEM_OPS) {
         memcpy(&rops, val, sizeof(rops));
+        if (!rops.ro_mutex_lock || !rops.ro_mutex_unlock) {
+            rops.ro_mutex_lock = pthread_mutex_lock;
+            rops.ro_mutex_unlock = pthread_mutex_unlock;
+        }
         return 0;
     }
 
@@ -634,9 +643,9 @@ static void *rmem_arena_alloc_locked(struct rmem_arena *ar, size_t size) {
 }
 
 void *rmem_arena_alloc(struct rmem_arena *ar, size_t size) {
-    pthread_mutex_lock(&ar->ar_lock);
+    LOCK(&ar->ar_lock);
     void *p = rmem_arena_alloc_locked(ar, size);
-    pthread_mutex_unlock(&ar->ar_lock);
+    UNLOCK(&ar->ar_lock);
     return p;
 }
 
@@ -660,17 +669,17 @@ void *rmem_arena_memalign(struct rmem_arena *ar, size_t alignment, size_t size) 
 
 void rmem_arena_free(struct rmem_arena *ar, void *p) {
     if (!p) return;
-    pthread_mutex_lock(&ar->ar_lock);
+    LOCK(&ar->ar_lock);
     for (struct rmem_slab *sl = ar->ar_slabs, *prev = NULL; sl; prev = sl, sl = sl->sl_next) {
         if ((uintptr_t)p < (uintptr_t)sl->sl_base || (uintptr_t)p >= ((uintptr_t)sl->sl_base + sl->sl_nobj * sl->sl_objsize))
             continue;
 
         rmem_slab_free(ar, sl, p);
         rmem_slab_to_front(ar, prev, sl);
-        pthread_mutex_unlock(&ar->ar_lock);
+        UNLOCK(&ar->ar_lock);
         return;
     }
-    pthread_mutex_unlock(&ar->ar_lock);
+    UNLOCK(&ar->ar_lock);
     ABORT("invalid pointer %p", p);
 }
 
@@ -694,20 +703,20 @@ void *rmem_arena_realloc(struct rmem_arena *ar, void *p, size_t size)
 
     size_t idx;
     struct rmem_slab *prev_sl = NULL;
-    pthread_mutex_lock(&ar->ar_lock);
+    LOCK(&ar->ar_lock);
     for (struct rmem_slab *sl = ar->ar_slabs; sl; sl = sl->sl_next) {
         if ((uintptr_t)p < (uintptr_t)sl->sl_base || (uintptr_t)p >= ((uintptr_t)sl->sl_base + sl->sl_nobj * sl->sl_objsize))
             continue;
 
         uintptr_t off = (uintptr_t)p - (uintptr_t)sl->sl_base;
         if (off % sl->sl_objsize != 0) {
-            pthread_mutex_unlock(&ar->ar_lock);
+            UNLOCK(&ar->ar_lock);
             ABORT("p %p objsize 0x%zx remainder 0x%zx", p, sl->sl_objsize, off % sl->sl_objsize);
         }
 
         idx = off / sl->sl_objsize;
         if (!bitmap_test_range(sl->sl_bitmap, idx, 1)) {
-            pthread_mutex_unlock(&ar->ar_lock);
+            UNLOCK(&ar->ar_lock);
             ABORT("detected double free on %p (objsize 0x%zx)", p, sl->sl_objsize);
         }
 
@@ -715,7 +724,7 @@ void *rmem_arena_realloc(struct rmem_arena *ar, void *p, size_t size)
         if (objsize == sl->sl_objsize) {
             if (objsize > size)
                 memset((char *)p + size, 0, sl->sl_objsize - size);
-            pthread_mutex_unlock(&ar->ar_lock);
+            UNLOCK(&ar->ar_lock);
             return p;
         }
         
@@ -724,19 +733,19 @@ void *rmem_arena_realloc(struct rmem_arena *ar, void *p, size_t size)
     }
 
     if (!prev_sl) {
-        pthread_mutex_unlock(&ar->ar_lock);
+        UNLOCK(&ar->ar_lock);
         ABORT("invalid pointer %p", p);
     }
 
     void *newp = rmem_arena_alloc_locked(ar, size);
     if (!newp) {
-        pthread_mutex_unlock(&ar->ar_lock);
+        UNLOCK(&ar->ar_lock);
         return NULL;
     }
 
     memcpy(newp, p, (prev_sl->sl_objsize < size ? prev_sl->sl_objsize : size));
     rmem_slab_free(ar, prev_sl, p);
-    pthread_mutex_unlock(&ar->ar_lock);
+    UNLOCK(&ar->ar_lock);
     return newp;
 }
 
@@ -748,12 +757,12 @@ int rmem_arena_duplicate(struct rmem_arena *dst_ar, struct rmem_arena *src_ar, v
     }
 
     if (src_ar > dst_ar) {
-        pthread_mutex_lock(&dst_ar->ar_lock);
-        pthread_mutex_lock(&src_ar->ar_lock);
+        LOCK(&dst_ar->ar_lock);
+        LOCK(&src_ar->ar_lock);
     }
     else {
-        pthread_mutex_lock(&src_ar->ar_lock);
-        pthread_mutex_lock(&dst_ar->ar_lock);
+        LOCK(&src_ar->ar_lock);
+        LOCK(&dst_ar->ar_lock);
     }
     
     struct rmem_slab *last_sl2 = dst_ar->ar_slabs;
@@ -769,8 +778,8 @@ int rmem_arena_duplicate(struct rmem_arena *dst_ar, struct rmem_arena *src_ar, v
             // fault in the fork child while holding the parent's arena lock,
             // which deadlocked the VM instead of reporting the failure.
             // errno is rmem_slab_create's.
-            pthread_mutex_unlock(&src_ar->ar_lock);
-            pthread_mutex_unlock(&dst_ar->ar_lock);
+            UNLOCK(&src_ar->ar_lock);
+            UNLOCK(&dst_ar->ar_lock);
             return -1;
         }
 
@@ -801,7 +810,7 @@ int rmem_arena_duplicate(struct rmem_arena *dst_ar, struct rmem_arena *src_ar, v
     if (done_cb)
         done_cb(arg);
 
-    pthread_mutex_unlock(&src_ar->ar_lock);
-    pthread_mutex_unlock(&dst_ar->ar_lock);
+    UNLOCK(&src_ar->ar_lock);
+    UNLOCK(&dst_ar->ar_lock);
     return 0;
 }

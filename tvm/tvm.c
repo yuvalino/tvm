@@ -61,6 +61,7 @@
 #if defined(__APPLE__)
 #include <util.h>
 #include <sys/param.h>
+#include <sys/event.h>
 #include <sys/mount.h>
 #include <sys/fileport.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -115,6 +116,21 @@ int sigtimedwait(const sigset_t *restrict, siginfo_t *restrict, const struct tim
 #include "unicorn/unicorn.h"
 #include "unicorn/x86.h"
 #include "unicorn/arm64.h"
+
+/*
+ * TVM's own mutexes are counted per thread (tls_locks_held): a thread waiting
+ * in one of the host's wait traps is torn down from the signal handler when
+ * its task exits (thread_in_kernel_wait), which is only safe when it holds
+ * none of TVM's locks and waits for none, or they stay held (or the mutex's
+ * waiter state wrong) for every task after it. Every pthread_mutex_lock of
+ * this file is counted, and rmem's and ulinker's through their ops
+ * (rmem_ops, ulinker_ops); a program's own locks are the host's, uncounted,
+ * and go with its task.
+ */
+static int tvm_mutex_lock(pthread_mutex_t *m);
+static int tvm_mutex_unlock(pthread_mutex_t *m);
+#define pthread_mutex_lock(m)   tvm_mutex_lock(m)
+#define pthread_mutex_unlock(m) tvm_mutex_unlock(m)
 
 /**
  * Instructions unclear, ended up implementing a kernel.
@@ -341,6 +357,12 @@ static inline int list_is_head(const struct list_head *list, const struct list_h
 	     !list_entry_is_head(pos, head, member);			\
 	     pos = list_next_entry(pos, member))
 
+#define list_for_each_entry_safe(pos, n, head, member)			\
+	for (pos = list_first_entry(head, typeof(*pos), member),	\
+	     n = list_next_entry(pos, member);				\
+	     !list_entry_is_head(pos, head, member);			\
+	     pos = n, n = list_next_entry(n, member))
+
 /////////////
 // MARK: Functions
 /////////////
@@ -525,6 +547,10 @@ void call_sighandler(uint64_t handler_pc, uint64_t arg0, uint64_t arg1, uint64_t
 static inline void tvm_sig_enter(void);
 static inline void tvm_sig_leave(void);
 static void tvm_sig_drain(void);
+
+#if defined(__APPLE__)
+static void kq_proc_exited(pid_t pid, int status);    // a task exited (see kevent64)
+#endif
 
 struct task;
 struct tvm_stack;
@@ -1725,7 +1751,7 @@ struct thread {
     siginfo_t thr_pending_siginfo[MAX_SIGNALS];
     ucontext_t thr_pending_ucontext[MAX_SIGNALS];
     sigset_t thr_sigmask;  // virtual signal mask (sigprocmask)
-    int thr_wake[2];  // a non-blocking pipe an F_SETLKW sleeps on, made on the thread's first (thread_wake_fd); -1 until then
+    int thr_wake[2];  // a non-blocking pipe an F_SETLKW or a poll() waits on, which signal_handler writes to, made on the thread's first (thread_wake_fd); -1 until then
     struct tvm_stack *thr_stack;  // the stack TVM allocated the thread, if (see stack_alloc)
 };
 
@@ -1747,6 +1773,7 @@ struct tvm_tls {
     int tls_tvm_emu_call_depth; // >0 while inside emulated execution in emulator_call_ex; signals defer and drain only at the emulator_step safe point
     int tls_sigshutup;
     int tls_tasks_lock_held; // set during task teardown when tasks_lock is held
+    int tls_locks_held;      // TVM mutexes held or being waited for (tvm_mutex_lock)
 
     compar_t tls_bsearch_compar;
     compar_t tls_qsort_compar;
@@ -1803,6 +1830,28 @@ __attribute__((noreturn)) static void vmabort(void)
     pthread_sigmask(SIG_UNBLOCK, &unblk, NULL);
     raise(SIGABRT);
     _exit(128 + SIGABRT);
+}
+
+static int tvm_mutex_lock(pthread_mutex_t *m)
+{
+    // counted before the wait: one waiting in it is in TVM's locking too
+    struct tvm_tls *t = TVM_TLS_PEEK();
+    if (t)
+        t->tls_locks_held++;
+    int r = (pthread_mutex_lock)(m);
+    if (r && t)
+        t->tls_locks_held--;
+    return r;
+}
+
+static int tvm_mutex_unlock(pthread_mutex_t *m)
+{
+    int r = (pthread_mutex_unlock)(m);
+    // a thread whose TLS came after the lock did not count it
+    struct tvm_tls *t = TVM_TLS_PEEK();
+    if (!r && t && t->tls_locks_held > 0)
+        t->tls_locks_held--;
+    return r;
 }
 
 static inline struct tvm_tls *tvm_tls(void) {
@@ -2954,6 +3003,7 @@ static void terminate_current_locked(int result)
 
     // Decide now; `current` may be cleared before the exit below.
     int is_init = (current == main_task);
+    pid_t exiting_pid = current->tsk_pid;
     struct tvm_stack *stack = current_thread->thr_stack;
 
     // Destroy this task's timers so the vtimer manager spawns no new callbacks.
@@ -3050,6 +3100,11 @@ static void terminate_current_locked(int result)
     // re-lock parent for SIGCHLD notification and waitpid wakeup below
     if (parent)
         task_lock(parent);
+
+#if defined(__APPLE__)
+    // kqueue watchers of its exit (EVFILT_PROC, see kevent64)
+    kq_proc_exited(exiting_pid, result);
+#endif
 
     // OS-level signals have been blocked since entry (see above), so nothing
     // can arrive on this thread once current is cleared below.
@@ -4456,6 +4511,44 @@ static inline void tvm_sig_leave(void)
     }
 }
 
+/*
+ * Whether the interrupted thread was blocked in one of the host's waiting
+ * system calls: its pc right after the svc of one of these stubs, where the
+ * kernel resumes it (Darwin arm64; elsewhere never). A thread there is in a
+ * wait and holds no lock of the host's libraries; the caller checks it holds
+ * none of TVM's either (tls_locks_held).
+ */
+#if defined(__APPLE__) && defined(__aarch64__)
+static uintptr_t kernel_wait_stubs[10];
+
+__attribute__((constructor))
+static void kernel_wait_stubs_init(void)
+{
+    // the Mach semaphore traps too: libuv's uv_sem_wait (node's inspector
+    // thread waits on one for its whole life) took a task's exit down to a
+    // hang, the thread never leaving its wait
+    static const char *const names[] = {
+        "__psynch_cvwait", "__psynch_mutexwait", "__semwait_signal", "__ulock_wait", "__ulock_wait2",
+        "__sigsuspend", "semaphore_wait_trap", "semaphore_timedwait_trap",
+        "semaphore_wait_signal_trap", "semaphore_timedwait_signal_trap" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
+        kernel_wait_stubs[i] = (uintptr_t)dlsym(RTLD_DEFAULT, names[i]);
+}
+
+static int thread_in_kernel_wait(void *ucontext)
+{
+    if (!ucontext)
+        return 0;
+    uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(((ucontext_t *)ucontext)->uc_mcontext->__ss);
+    for (size_t i = 0; i < sizeof(kernel_wait_stubs) / sizeof(*kernel_wait_stubs); i++)
+        if (kernel_wait_stubs[i] && pc == kernel_wait_stubs[i] + 8)   // mov x16, #n; svc #0x80
+            return 1;
+    return 0;
+}
+#else
+static int thread_in_kernel_wait(void *ucontext) { return 0; }
+#endif
+
 /**
  * OS-level signal handler installed via sigaction.
  *
@@ -4501,6 +4594,26 @@ static void signal_handler(int signum, siginfo_t *siginfo, void *ucontext)
         // syscall-generated signal completes the syscall (e.g. EPIPE) after
         // the handler returns.
         return;
+    }
+
+    // A sibling thread is tearing the task down and pokes this one with
+    // SIGCONT (terminate_current_locked), waiting for it to leave; a thread
+    // blocked in the host's own wait (a native C++ program's
+    // std::condition_variable, which goes to libsystem_pthread directly:
+    // lld's thread pool) never comes back into TVM to do so, and the exit
+    // hung. Blocked in one of those traps it holds none of the host's locks,
+    // so it leaves from here. The same for a thread parked in TVM's pause()
+    // or sigsuspend(), which wait in the host's sigsuspend holding nothing:
+    // CPython (3.14+) parks a daemon thread that outlives the interpreter in
+    // pause() for good (PyThread_hang_thread), as http.server's handlers of
+    // a browser's idle connections do, and exit() after Ctrl+C hung on them.
+    if (signum == SIGCONT && tls->tls_locks_held == 0 && thread_in_kernel_wait(ucontext)) {
+        struct thread *exiting = __atomic_load_n(&tls->tls_current->tsk_exiting_thread, __ATOMIC_ACQUIRE);
+        if (exiting && exiting != current_thread) {
+            pthread_mutex_lock(&tasks_lock);
+            task_lock(current);
+            thread_exit_for_task_exit_locked();  // releases both locks, no return
+        }
     }
 
     int hardware_fault = siginfo->si_code > 0 && (signum == SIGSEGV || signum == SIGBUS || signum == SIGILL || signum == SIGFPE);
@@ -10980,6 +11093,7 @@ static void _fmc_ ## _name () { list_add_tail( & (_fm_ ## _name).fm_list, &all_f
 #define __MAP4(m,t,a,...) m(t,a), __MAP3(m,__VA_ARGS__)
 #define __MAP5(m,t,a,...) m(t,a), __MAP4(m,__VA_ARGS__)
 #define __MAP6(m,t,a,...) m(t,a), __MAP5(m,__VA_ARGS__)
+#define __MAP7(m,t,a,...) m(t,a), __MAP6(m,__VA_ARGS__)
 #define __MAP(n,...) __MAP##n(__VA_ARGS__)
 
 #define __LAST1(m,t,a,...) m(t,a)
@@ -10988,6 +11102,7 @@ static void _fmc_ ## _name () { list_add_tail( & (_fm_ ## _name).fm_list, &all_f
 #define __LAST4(m,t,a,...) __LAST3(m,__VA_ARGS__)
 #define __LAST5(m,t,a,...) __LAST4(m,__VA_ARGS__)
 #define __LAST6(m,t,a,...) __LAST5(m,__VA_ARGS__)
+#define __LAST7(m,t,a,...) __LAST6(m,__VA_ARGS__)
 #define __LAST(n,...) __LAST##n(__VA_ARGS__)
 
 #define __FN_DECL(t, a)	t a
@@ -11046,6 +11161,7 @@ void __tvm_##_name##_va(__MAP(_x, __FN_DECL, __VA_ARGS__), va_list __ap)
 #define FUNCTION_DEFINE4(_rettype, _name, ...) __FUNCTION_DEFINEx(4, _rettype, _name, __VA_ARGS__)
 #define FUNCTION_DEFINE5(_rettype, _name, ...) __FUNCTION_DEFINEx(5, _rettype, _name, __VA_ARGS__)
 #define FUNCTION_DEFINE6(_rettype, _name, ...) __FUNCTION_DEFINEx(6, _rettype, _name, __VA_ARGS__)
+#define FUNCTION_DEFINE7(_rettype, _name, ...) __FUNCTION_DEFINEx(7, _rettype, _name, __VA_ARGS__)
 
 #define FUNCTION_DEFINE_VOID0(_name)      __FUNCTION_DEFINE_VOIDx(0, _name)
 #define FUNCTION_DEFINE_VOID1(_name, ...) __FUNCTION_DEFINE_VOIDx(1, _name, __VA_ARGS__)
@@ -12333,6 +12449,8 @@ int rmem_munmap(void *addr, size_t size) {
 struct rmem_ops rmem_ops = {
     .ro_mmap = rmem_mmap,
     .ro_munmap = rmem_munmap,
+    .ro_mutex_lock = tvm_mutex_lock,
+    .ro_mutex_unlock = tvm_mutex_unlock,
 };
 
 #define ULINKER_ARENA(_arg) ((_arg) ? ((struct task *)arg)->tsk_ar : global_arena)
@@ -12402,6 +12520,9 @@ static struct ulinker_ops ulinker_ops = {
 
     .uo_dlopen = ulinker_dlopen_host,
     .uo_dlclose = ulinker_dlclose_host,
+
+    .uo_mutex_lock = tvm_mutex_lock,
+    .uo_mutex_unlock = tvm_mutex_unlock,
 };
 
 static void *ulinker_external_dlsym(void *arg, const char *s, int emu)
@@ -15115,13 +15236,53 @@ static int tvm_poll_host_masked(struct pollfd *realfds, nfds_t nfds, const struc
 #endif
 }
 
+static int signal_deliverable(void);
+static int thread_wake_fd(void);
+
+/*
+ * Whether another thread of the caller's task is tearing it down
+ * (terminate_current_locked), waiting for this one to leave.
+ */
+static int task_exiting_by_other(void)
+{
+    if (!current || !current_thread)
+        return 0;
+    struct thread *exiting = __atomic_load_n(&current->tsk_exiting_thread, __ATOMIC_ACQUIRE);
+    return exiting && exiting != current_thread;
+}
+
+/*
+ * Leave the task if it is being torn down, from a wait of TVM's own that
+ * the teardown ended (EINTR), holding nothing by then: as waitpid() does.
+ * Such a wait used to end only for a signal the thread did not block, and
+ * the program then waited again: the teardown pokes the task's threads
+ * with SIGCONT, which a thread blocking it never saw, and a program that
+ * retries an interrupted wait (an event loop's kevent()) never came back
+ * for good either way. Bun's "HTTP Client" thread is both: every `bun add`
+ * and opencode run in the app hung at exit until the thread's next event,
+ * close to a minute later.
+ */
+static void thread_leave_if_task_exiting(void)
+{
+    // only from the outermost call, which holds nothing of TVM's: a nested
+    // one's caller holds what it took (kevent64 the kqueue's file) and
+    // leaves itself once it has let go
+    if (tvm_sig_blocked || !task_exiting_by_other())
+        return;
+    tvm_sig_enter();
+    pthread_mutex_lock(&tasks_lock);
+    task_lock(current);
+    thread_exit_for_task_exit_locked();  // releases both locks, no return
+}
+
 // poll() over the task's descriptors: each translated to the host
 // descriptor behind it for the host wait, which is poll() with `timeout`,
 // or with `os_mask` the masked wait of tvm_poll_host_masked with `ts`.
 static int tvm_poll_host(struct pollfd *fds, nfds_t nfds, int timeout, const struct timespec *ts, const sigset_t *os_mask)
 {
     int ret = -1;
-    struct pollfd *realfds = VMCALL(malloc, nfds * sizeof(*fds));
+    // one more entry: the thread's wake pipe (see the wait below)
+    struct pollfd *realfds = VMCALL(malloc, (nfds + 1) * sizeof(*fds));
     if (!realfds) {
         errno = ENOMEM;
         return ret;
@@ -15137,33 +15298,88 @@ static int tvm_poll_host(struct pollfd *fds, nfds_t nfds, int timeout, const str
 
     tvm_sig_enter();
 
+    // As the kernel's poll: a negative descriptor is skipped (revents 0)
+    // and one that is not open is reported POLLNVAL, in its entry, without
+    // failing the call or waiting. CPython on Apple platforms tests exactly
+    // that at import (select_have_broken_poll) and drops select.poll when
+    // it fails, which disabled its interactive console (pyrepl).
+    int nval = 0;
     for (int i = 0; i < nfds; i++) {
-        files[i] = file_for_task(current, fds[i].fd);
+        realfds[i].revents = 0;
+        files[i] = fds[i].fd < 0 ? NULL : file_for_task(current, fds[i].fd);
         if (!files[i]) {
-            for (int j = 0; j < i; j++) {
-                file_lock(files[j], 0);
-                file_unlock(files[j], 1);
-            }
-            tvm_sig_leave();
-            VMCALL(free, files);
-            VMCALL(free, realfds);
-            return ret;
+            if (fds[i].fd >= 0)
+                nval++;
+            realfds[i].fd = -1;
+            continue;
         }
         realfds[i].fd = files[i]->f_rfd;
         file_unlock(files[i], 0);
     }
 
+    struct timespec zero = { 0, 0 };
+    int wake = os_mask || !current_thread ? -1 : thread_wake_fd();
     if (os_mask)
-        ret = tvm_poll_host_masked(realfds, nfds, ts, os_mask);
-    else
-        ret = poll(realfds, nfds, timeout);
+        ret = tvm_poll_host_masked(realfds, nfds, nval ? &zero : ts, os_mask);
+    else if (wake < 0)
+        ret = poll(realfds, nfds, nval ? 0 : timeout);
+    else {
+        // A signal ends the wait, as the kernel's: one that came from here
+        // on was deferred (signals are blocked, tvm_sig_enter) and is
+        // dispatched on the way out, but did not interrupt a host poll()
+        // that was not running yet, which then waited on with it pending.
+        // signal_handler writes to the thread's wake pipe as it defers one
+        // (see rlock_sleep), so the wait watches the pipe too. Seen as
+        // dropbear's session missing its child's SIGCHLD now and then, its
+        // handler being what wakes its select(): the client hung once the
+        // sftp-server had exited.
+        int ms = nval ? 0 : timeout;
+        struct timespec start;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        realfds[nfds] = (struct pollfd){ .fd = wake, .events = POLLIN };
+        for (;;) {
+            if (signal_deliverable() || task_exiting_by_other()) {
+                errno = EINTR;
+                ret = -1;
+                break;
+            }
+            ret = poll(realfds, nfds + 1, ms);
+            if (ret <= 0 || !realfds[nfds].revents)
+                break;
+            if (--ret > 0)
+                break;  // descriptors are ready: those
+            // only the pipe: a signal the guest blocks, which stays pending
+            // and must not end the wait. Again, for what is left of it.
+            (void)thread_wake_fd();
+            if (ms > 0) {
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                long long gone = (now.tv_sec - start.tv_sec) * 1000LL + (now.tv_nsec - start.tv_nsec) / 1000000;
+                ms = gone >= timeout ? 0 : (int)(timeout - gone);
+            }
+            if (ms == 0)
+                break;  // its time is up, ret 0
+        }
+    }
     int err = errno;
+
+    if (ret >= 0 && nval) {
+        ret = 0;
+        for (int i = 0; i < nfds; i++) {
+            if (!files[i])
+                realfds[i].revents = fds[i].fd < 0 ? 0 : POLLNVAL;
+            if (realfds[i].revents)
+                ret++;
+        }
+    }
 
     for (int i = 0; i < nfds; i++)
         realfds[i].fd = fds[i].fd;
     memcpy(fds, realfds, nfds * sizeof(*fds));
 
     for (int i = 0; i < nfds; i++) {
+        if (!files[i])
+            continue;
         file_lock(files[i], 0);
         file_unlock(files[i], 1);
     }
@@ -15172,6 +15388,8 @@ static int tvm_poll_host(struct pollfd *fds, nfds_t nfds, int timeout, const str
 
     VMCALL(free, files);
     VMCALL(free, realfds);
+    if (ret == -1 && err == EINTR)
+        thread_leave_if_task_exiting();
     errno = err;
     return ret;
 }
@@ -15179,6 +15397,409 @@ static int tvm_poll_host(struct pollfd *fds, nfds_t nfds, int timeout, const str
 FUNCTION_DEFINE3(int, poll, struct pollfd *, fds, nfds_t, nfds, int, timeout) {
     return tvm_poll_host(fds, nfds, timeout, NULL, NULL);
 }
+
+#if defined(__APPLE__)
+/*
+ * kqueue(2). A kqueue is the host's, held as one of the task's descriptors,
+ * and kevent() translates what in it names something of the task's:
+ *  - a descriptor (EVFILT_READ, _WRITE, _VNODE, _EXCEPT): the program's
+ *    descriptor number goes to the host as the host descriptor behind it,
+ *    and comes back as the program's. They were passed as they were, so
+ *    the host watched whatever its own descriptor of that number was (or
+ *    none: EBADF), and Bun's event loop -- every socket, pipe and child of
+ *    a Bun program, Claude Code's API connection -- never saw its events.
+ *  - a process (EVFILT_PROC): a task is no host process, and its pid none
+ *    the host knows. Its exit is watched here instead: an EVFILT_USER event
+ *    in the same host kqueue stands for it, which the task's exit triggers
+ *    (kq_proc_exited) and which is reported as the EVFILT_PROC event asked
+ *    for. NOTE_EXIT only, which is what a parent waits for (Bun's spawned
+ *    processes); NOTE_FORK, NOTE_EXEC and NOTE_SIGNAL are not reported.
+ * Everything else (timers, EVFILT_USER, mach ports) is the host's as it is.
+ * A wait is a host wait for the kqueue to become readable (TVM's poll, so
+ * that a signal interrupts it, as the kernel's), then the events collected
+ * without blocking.
+ */
+struct kq_proc_watch {
+    struct list_head w_list;
+    uint64_t w_kqgen;   // the kqueue's: its file's f_gencnt
+    int      w_kq;      // a host descriptor of it: the program may close its own
+    pid_t    w_pid;
+    pid_t    w_owner;   // the task that asked: its watches go when it exits
+    uint64_t w_ident;   // the EVFILT_USER event standing for it
+    uint32_t w_fflags;  // what the program asked for (NOTE_EXIT, NOTE_EXITSTATUS)
+    uint64_t w_udata;   // its udata: every change to an event replaces the event's
+    int      w_fired;
+    int      w_status;
+};
+
+static LIST_HEAD(kq_proc_watches);
+static pthread_mutex_t kq_proc_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t kq_proc_seq;
+#define KQ_PROC_IDENT_BASE 0x74766d0000000000ULL   // "tvm": EVFILT_USER idents of TVM's own
+#define KQ_PROC_IDENT_MASK 0xffffff0000000000ULL
+
+static void kq_proc_fire_locked(struct kq_proc_watch *w, int status)
+{
+    w->w_fired = 1;
+    w->w_status = status;
+    struct kevent64_s ev = { .ident = w->w_ident, .filter = EVFILT_USER, .fflags = NOTE_TRIGGER, .udata = w->w_udata };
+    (void)kevent64(w->w_kq, &ev, 1, NULL, 0, KEVENT_FLAG_IMMEDIATE, NULL);
+}
+
+static void kq_proc_free_locked(struct kq_proc_watch *w)
+{
+    list_del(&w->w_list);
+    close(w->w_kq);
+    kfree(w);
+}
+
+// A task exited (terminate_current_locked, with tasks_lock held): the
+// events watching it fire, and the watches it made itself go, with the
+// host descriptor each holds. A program that exits (or is killed) with
+// children unreaped never deletes them, nor receives their events, which
+// is when the others are freed; its kqueue is gone with it. (A fork child
+// has a dup of the kqueue here, where Darwin gives it none that works, and
+// a watch it adds for a pid its parent watches is the parent's, which goes
+// with the parent: programs do not use a kqueue across fork.)
+static void kq_proc_exited(pid_t pid, int status)
+{
+    struct kq_proc_watch *w, *tmp;
+    pthread_mutex_lock(&kq_proc_lock);
+    list_for_each_entry_safe(w, tmp, &kq_proc_watches, w_list) {
+        if (w->w_owner == pid)
+            kq_proc_free_locked(w);
+        else if (w->w_pid == pid && !w->w_fired)
+            kq_proc_fire_locked(w, status);
+    }
+    pthread_mutex_unlock(&kq_proc_lock);
+}
+
+// An EVFILT_PROC change to the kqueue `rkq` (generation `gen`): 0 or an
+// errno, as the kernel would report it.
+static int kq_proc_change(int rkq, uint64_t gen, const struct kevent64_s *ch)
+{
+    const uint16_t pass = EV_ONESHOT | EV_DISPATCH | EV_ENABLE | EV_DISABLE;
+    int err = 0;
+    // tasks_lock first (the exit path holds it when it fires): a task that
+    // exits is either found exited here or fires the watch made here
+    pthread_mutex_lock(&tasks_lock);
+    pthread_mutex_lock(&kq_proc_lock);
+    struct kq_proc_watch *w, *found = NULL;
+    list_for_each_entry(w, &kq_proc_watches, w_list) {
+        if (w->w_kqgen == gen && w->w_pid == (pid_t)ch->ident) {
+            found = w;
+            break;
+        }
+    }
+    if (ch->flags & EV_DELETE) {
+        if (!found)
+            err = ENOENT;
+        else {
+            struct kevent64_s ev = { .ident = found->w_ident, .filter = EVFILT_USER, .flags = EV_DELETE };
+            (void)kevent64(rkq, &ev, 1, NULL, 0, KEVENT_FLAG_IMMEDIATE, NULL);
+            kq_proc_free_locked(found);
+        }
+    }
+    else if (ch->flags & EV_ADD) {
+        struct task *t = task_lookup_pid((pid_t)ch->ident, 0);
+        int zombie = t && (t->tsk_state & TS_ZOMBIE);
+        int status = t ? t->tsk_result : 0;
+        if (t)
+            task_unlock(t);
+        if (!t)
+            err = ESRCH;
+        else {
+            w = found;
+            if (!w && (w = kalloc(sizeof(*w)))) {
+                memset(w, 0, sizeof(*w));
+                w->w_kq = dup(rkq);
+                if (w->w_kq < 0) {
+                    err = errno;
+                    kfree(w);
+                    w = NULL;
+                }
+                else {
+                    w->w_kqgen = gen;
+                    w->w_pid = (pid_t)ch->ident;
+                    w->w_owner = current->tsk_pid;
+                    w->w_ident = KQ_PROC_IDENT_BASE | ++kq_proc_seq;
+                    list_add(&w->w_list, &kq_proc_watches);
+                }
+            }
+            else if (!w)
+                err = ENOMEM;
+            if (w) {
+                w->w_fflags = ch->fflags;
+                w->w_udata = ch->udata;
+                struct kevent64_s ev = {
+                    .ident = w->w_ident, .filter = EVFILT_USER,
+                    .flags = EV_ADD | EV_CLEAR | (ch->flags & pass),
+                    .udata = ch->udata,
+                };
+                if (kevent64(rkq, &ev, 1, NULL, 0, KEVENT_FLAG_IMMEDIATE, NULL) < 0) {
+                    err = errno;
+                    kq_proc_free_locked(w);
+                }
+                else if (zombie && !w->w_fired)
+                    kq_proc_fire_locked(w, status);
+            }
+        }
+    }
+    else if (ch->flags & (EV_ENABLE | EV_DISABLE)) {
+        if (!found)
+            err = ENOENT;
+        else {
+            struct kevent64_s ev = { .ident = found->w_ident, .filter = EVFILT_USER, .flags = ch->flags & pass, .udata = ch->udata };
+            if (kevent64(rkq, &ev, 1, NULL, 0, KEVENT_FLAG_IMMEDIATE, NULL) < 0)
+                err = errno;
+            else
+                found->w_udata = ch->udata;
+        }
+    }
+    pthread_mutex_unlock(&kq_proc_lock);
+    pthread_mutex_unlock(&tasks_lock);
+    return err;
+}
+
+static int kq_filter_is_fd(int16_t filter)
+{
+    return filter == EVFILT_READ || filter == EVFILT_WRITE || filter == EVFILT_VNODE || filter == EVFILT_EXCEPT;
+}
+
+// The task's descriptor behind host descriptor `rfd`, or -1.
+static int task_nfd_for_rfd(struct task *t, int rfd)
+{
+    int nfd = -1;
+    task_lock(t);
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (t->tsk_files[i] && t->tsk_files[i]->f_rfd == rfd) {
+            nfd = i;
+            break;
+        }
+    }
+    task_unlock(t);
+    return nfd;
+}
+
+// An event the host returned, as the program's.
+static void kq_event_from_host(struct kevent64_s *ev)
+{
+    if (kq_filter_is_fd(ev->filter)) {
+        int nfd = task_nfd_for_rfd(current, (int)ev->ident);
+        if (nfd >= 0)
+            ev->ident = (uint64_t)nfd;
+        return;
+    }
+    if (ev->filter != EVFILT_USER || (ev->ident & KQ_PROC_IDENT_MASK) != KQ_PROC_IDENT_BASE)
+        return;
+    pthread_mutex_lock(&kq_proc_lock);
+    struct kq_proc_watch *w;
+    list_for_each_entry(w, &kq_proc_watches, w_list) {
+        if (w->w_ident != ev->ident)
+            continue;
+        ev->filter = EVFILT_PROC;
+        ev->ident = (uint64_t)w->w_pid;
+        if (!(ev->flags & EV_ERROR)) {
+            // the process is gone: its event goes with it, as the kernel's
+            ev->fflags = NOTE_EXIT | (w->w_fflags & NOTE_EXITSTATUS);
+            ev->data = (w->w_fflags & NOTE_EXITSTATUS) ? w->w_status : 0;
+            ev->flags |= EV_EOF | EV_ONESHOT;
+            struct kevent64_s del = { .ident = w->w_ident, .filter = EVFILT_USER, .flags = EV_DELETE };
+            (void)kevent64(w->w_kq, &del, 1, NULL, 0, KEVENT_FLAG_IMMEDIATE, NULL);
+            kq_proc_free_locked(w);
+        }
+        break;
+    }
+    pthread_mutex_unlock(&kq_proc_lock);
+}
+
+static int tvm_kevent64(int kq, const struct kevent64_s *changelist, int nchanges,
+                        struct kevent64_s *eventlist, int nevents, unsigned int flags,
+                        const struct timespec *timeout)
+{
+    if (nchanges < 0 || nevents < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    tvm_sig_enter();
+    struct file *kqf = file_for_task(current, kq);
+    if (!kqf) {
+        tvm_sig_leave();
+        errno = EBADF;
+        return -1;
+    }
+    int rkq = kqf->f_rfd;
+    uint64_t gen = kqf->f_gencnt;
+    file_unlock(kqf, 0);
+
+    int ret = -1, err = 0;
+    int nlocal = 0;     // errors and receipts made here, at the head of eventlist
+    struct kevent64_s *hostch = nchanges ? VMCALL(malloc, nchanges * sizeof(*hostch)) : NULL;
+    int nhost = 0;
+    if (nchanges && !hostch) {
+        err = ENOMEM;
+        goto out;
+    }
+    for (int i = 0; i < nchanges; i++) {
+        struct kevent64_s ch = changelist[i];
+        int cherr = 0, local = 0;
+        if (ch.filter == EVFILT_PROC) {
+            cherr = kq_proc_change(rkq, gen, &ch);
+            local = 1;
+        }
+        else if (kq_filter_is_fd(ch.filter)) {
+            struct file *f = file_for_task(current, (int)ch.ident);
+            if (!f || f->f_rfd < 0)
+                cherr = EBADF;
+            else
+                ch.ident = (uint64_t)f->f_rfd;
+            if (f)
+                file_unlock(f, 1);
+            local = cherr != 0;
+        }
+        if (!local) {
+            hostch[nhost++] = ch;
+            continue;
+        }
+        if (cherr || (ch.flags & EV_RECEIPT)) {
+            if (nlocal >= nevents) {
+                // no room to report it: the call fails with it
+                if (cherr) {
+                    err = cherr;
+                    goto out;
+                }
+                continue;
+            }
+            struct kevent64_s *e = &eventlist[nlocal++];
+            *e = changelist[i];
+            e->flags = EV_ERROR;
+            e->data = cherr;
+        }
+    }
+
+    int zero = timeout && timeout->tv_sec == 0 && timeout->tv_nsec == 0;
+    int room = nevents - nlocal;
+    int r = kevent64(rkq, hostch, nhost, eventlist + nlocal, room, flags | KEVENT_FLAG_IMMEDIATE, NULL);
+    if (r < 0) {
+        err = errno;
+        goto out;
+    }
+
+    // KEVENT_FLAG_ERROR_EVENTS: the changes' errors only, never a wait
+    if (r == 0 && nlocal == 0 && room > 0 && !zero && !(flags & (KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS))) {
+        struct timespec start;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (;;) {
+            int ms = -1;
+            if (timeout) {
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                long long left = (timeout->tv_sec - (now.tv_sec - start.tv_sec)) * 1000000000LL
+                               + (timeout->tv_nsec - (now.tv_nsec - start.tv_nsec));
+                if (left <= 0)
+                    break;
+                ms = (int)((left + 999999) / 1000000);
+            }
+            struct pollfd pfd = { .fd = kq, .events = POLLIN };
+            int pr = tvm_poll_host(&pfd, 1, ms, NULL, NULL);
+            if (pr < 0) {
+                err = errno;
+                goto out;
+            }
+            if (pr == 0 || (pfd.revents & POLLNVAL)) {
+                if (pfd.revents & POLLNVAL) {
+                    err = EBADF;
+                    goto out;
+                }
+                break;
+            }
+            r = kevent64(rkq, NULL, 0, eventlist, room, flags | KEVENT_FLAG_IMMEDIATE, NULL);
+            if (r < 0) {
+                err = errno;
+                goto out;
+            }
+            if (r > 0)
+                break;
+        }
+    }
+
+    for (int i = nlocal; i < nlocal + r; i++)
+        kq_event_from_host(&eventlist[i]);
+    ret = nlocal + r;
+
+out:
+    VMCALL(free, hostch);
+    file_lock(kqf, 0);
+    file_unlock(kqf, 1);
+    tvm_sig_leave();
+    if (ret < 0 && err == EINTR)
+        thread_leave_if_task_exiting();
+    if (ret < 0)
+        errno = err;
+    return ret;
+}
+
+FUNCTION_DEFINE0(int, kqueue) {
+    tvm_sig_enter();
+    int r = kqueue();
+    if (r < 0) {
+        tvm_sig_leave();
+        return -1;
+    }
+    int f = task_new_fd(current, r);
+    if (f < 0) {
+        close(r);
+        errno = EMFILE;
+    }
+    tvm_sig_leave();
+    return f;
+}
+
+FUNCTION_DEFINE7(int, kevent64, int, kq, const struct kevent64_s *, changelist, int, nchanges,
+                 struct kevent64_s *, eventlist, int, nevents, unsigned int, flags,
+                 const struct timespec *, timeout) {
+    return tvm_kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout);
+}
+
+static void kevent_to64(const struct kevent *k, struct kevent64_s *k64)
+{
+    *k64 = (struct kevent64_s){
+        .ident = k->ident, .filter = k->filter, .flags = k->flags,
+        .fflags = k->fflags, .data = k->data, .udata = (uint64_t)(uintptr_t)k->udata,
+    };
+}
+
+FUNCTION_DEFINE6(int, kevent, int, kq, const struct kevent *, changelist, int, nchanges,
+                 struct kevent *, eventlist, int, nevents, const struct timespec *, timeout) {
+    if (nchanges < 0 || nevents < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct kevent64_s *ch = nchanges ? VMCALL(malloc, nchanges * sizeof(*ch)) : NULL;
+    struct kevent64_s *ev = nevents ? VMCALL(malloc, nevents * sizeof(*ev)) : NULL;
+    if ((nchanges && !ch) || (nevents && !ev)) {
+        VMCALL(free, ch);
+        VMCALL(free, ev);
+        errno = ENOMEM;
+        return -1;
+    }
+    for (int i = 0; i < nchanges; i++)
+        kevent_to64(&changelist[i], &ch[i]);
+    int r = tvm_kevent64(kq, ch, nchanges, ev, nevents, 0, timeout);
+    int err = errno;
+    for (int i = 0; i < r; i++) {
+        eventlist[i] = (struct kevent){
+            .ident = (uintptr_t)ev[i].ident, .filter = ev[i].filter, .flags = ev[i].flags,
+            .fflags = ev[i].fflags, .data = (intptr_t)ev[i].data, .udata = (void *)(uintptr_t)ev[i].udata,
+        };
+    }
+    VMCALL(free, ch);
+    VMCALL(free, ev);
+    errno = err;
+    return r;
+}
+#endif
 
 // A signal pending for this task or thread that the mask `mask` lets through.
 static int tvm_sig_pending_unblocked(const sigset_t *mask)
@@ -15299,8 +15920,9 @@ static int signal_deliverable(void)
     return 0;
 }
 
-// The calling thread's wake pipe, read end, made on its first F_SETLKW and
-// emptied: what is in it from before is no news. -1 if it cannot be made.
+// The calling thread's wake pipe, read end, made on its first F_SETLKW or
+// poll() and emptied: what is in it from before is no news. -1 if it cannot
+// be made.
 static int thread_wake_fd(void)
 {
     struct thread *thr = current_thread;

@@ -1,5 +1,6 @@
 #pragma once
 #include <stddef.h>
+#include <pthread.h>
 
 enum {
     RMEM_PRINT_CB,
@@ -10,6 +11,10 @@ enum {
 struct rmem_ops {
     void *(*ro_mmap)(void *, size_t, int, int, int, off_t);
     int   (*ro_munmap)(void *, size_t);
+
+    // the arena locks; NULL is pthread_mutex_lock/unlock
+    int   (*ro_mutex_lock)(pthread_mutex_t *);
+    int   (*ro_mutex_unlock)(pthread_mutex_t *);
 };
 
 int rmem_setopt(int opt, void *val);

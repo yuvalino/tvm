@@ -682,6 +682,109 @@ TEST(FDsPoll) {
     ASSERT_NEQ(FD_ISSET(pp[0], &rfds), 0);
 }
 
+// A descriptor that is not open is POLLNVAL in its entry, at once, and a
+// negative one is skipped; neither fails the call. CPython tests the first
+// at import and leaves select.poll out (and its console with it) otherwise.
+TEST(FDsPollNval) {
+    int pp[2];
+    ASSERT_EQ(0, pipe(pp));
+    int closed = dup(pp[0]);
+    ASSERT_NEQ(closed, -1);
+    ASSERT_EQ(0, close(closed));
+
+    struct pollfd fd[3] = {
+        {.fd = closed, .events = POLLIN | POLLPRI | POLLOUT, .revents = POLLHUP},
+        {.fd = -1, .events = POLLIN, .revents = POLLIN},
+        {.fd = pp[1], .events = POLLOUT, .revents = 0},
+    };
+    // waits for nothing: the timeout would fail the test runner's deadline
+    ASSERT_EQ(poll(fd, 3, 60000), 2);
+    ASSERT_EQ(fd[0].revents, POLLNVAL);
+    ASSERT_EQ(fd[1].revents, 0);
+    ASSERT_EQ(fd[2].revents & POLLOUT, POLLOUT);
+
+    struct pollfd only = {.fd = closed, .events = POLLIN, .revents = 0};
+    ASSERT_EQ(poll(&only, 1, 0), 1);
+    ASSERT_EQ(only.revents, POLLNVAL);
+
+    struct pollfd none = {.fd = -1, .events = POLLIN, .revents = POLLIN};
+    ASSERT_EQ(poll(&none, 1, 0), 0);
+    ASSERT_EQ(none.revents, 0);
+
+    ASSERT_EQ(0, close(pp[0]));
+    ASSERT_EQ(0, close(pp[1]));
+}
+
+// A signal sent to a thread as it goes into poll() wakes it: its handler
+// writes to a self-pipe the thread polls, as dropbear's SIGCHLD handler
+// does. One landing after TVM had blocked signals for the call, and before
+// the host poll() began, was deferred until poll() returned, which it then
+// did not: dropbear missed its child's exit now and then.
+static int poll_wakeup_pipe[2];
+static void poll_wakeup_handler(int sig)
+{
+    (void)sig;
+    int e = errno;
+    (void)write(poll_wakeup_pipe[1], "", 1);
+    errno = e;
+}
+
+struct poll_wakeup_arg {
+    int seen;   // bytes the handler wrote that the thread read
+    int done;
+};
+
+static void *poll_wakeup_poller(void *p)
+{
+    struct poll_wakeup_arg *a = p;
+    while (!__atomic_load_n(&a->done, __ATOMIC_ACQUIRE)) {
+        struct pollfd pfd = { .fd = poll_wakeup_pipe[0], .events = POLLIN };
+        if (poll(&pfd, 1, -1) == 1) {
+            char buf[64];
+            ssize_t n = read(poll_wakeup_pipe[0], buf, sizeof(buf));
+            if (n > 0)
+                __atomic_add_fetch(&a->seen, (int)n, __ATOMIC_RELEASE);
+        }
+    }
+    return NULL;
+}
+
+TEST(PollSignalWakeup) {
+    ASSERT_EQ(0, pipe(poll_wakeup_pipe));
+    ASSERT_EQ(0, fcntl(poll_wakeup_pipe[0], F_SETFL, O_NONBLOCK));
+    struct sigaction sa = { .sa_handler = poll_wakeup_handler }, old;
+    sigemptyset(&sa.sa_mask);
+    ASSERT_EQ(0, sigaction(SIGUSR1, &sa, &old));
+
+    struct poll_wakeup_arg a = { 0, 0 };
+    pthread_t t;
+    ASSERT_EQ(0, pthread_create(&t, NULL, poll_wakeup_poller, &a));
+
+    int lost = -1;
+    for (int i = 0; i < 3000 && lost < 0; i++) {
+        ASSERT_EQ(0, pthread_kill(t, SIGUSR1));
+        struct timespec start, now;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        while (__atomic_load_n(&a.seen, __ATOMIC_ACQUIRE) < i + 1) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec - start.tv_sec >= 2) {
+                lost = i;
+                break;
+            }
+            sched_yield();
+        }
+    }
+
+    // let the thread go either way: a byte it reads ends its poll()
+    __atomic_store_n(&a.done, 1, __ATOMIC_RELEASE);
+    ASSERT_EQ(1, write(poll_wakeup_pipe[1], "", 1));
+    ASSERT_EQ(0, pthread_join(t, NULL));
+    ASSERT_EQ(0, sigaction(SIGUSR1, &old, NULL));
+    ASSERT_EQ(0, close(poll_wakeup_pipe[0]));
+    ASSERT_EQ(0, close(poll_wakeup_pipe[1]));
+    ASSERT_EQ(lost, -1);
+}
+
 // --- fork's pointer fixup and adjacent ints ---
 
 /*
