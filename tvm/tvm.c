@@ -6,6 +6,7 @@
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #include <libkern/OSCacheControl.h>
+#include <malloc/malloc.h>
 #if TARGET_OS_IOS
 #define __IOS_UNAVAILABLE
 #define __IOS_PROHIBITED
@@ -12531,11 +12532,17 @@ static int is_noemu_binary(const char *pathname)
 static void usershell_cache_init(void);
 static void user_passwd_init(void);
 
-#if defined(__linux__)
 /*
  * gdb JIT registration of guest images (see ULINKER_GDB_JIT): TVM_GDB_JIT=1
  * or 0 decides; otherwise only when a tracer is attached at startup
- * (`gdb --args tvm ...`). Runs before any task exists, on the host's calls.
+ * (`gdb --args tvm ...`, `lldb -- tvm ...`). Runs before any task exists, on
+ * the host's calls.
+ *
+ * On Darwin it was always on. A Mach-O entry is a copy of the whole image
+ * file, made at every load and every fork, in the task's own memory: 122 MB
+ * for node, held by each node task for its lifetime. Claude Code under node
+ * peaked at 3.4 GB on macOS, and iOS killed the app for its memory as soon
+ * as Claude Code started (jetsam, per-process-limit).
  */
 static int tvm_want_gdb_jit(void)
 {
@@ -12543,6 +12550,14 @@ static int tvm_want_gdb_jit(void)
     if (env && *env)
         return 0 != strcmp(env, "0");
 
+#if defined(__APPLE__)
+    struct kinfo_proc kp;
+    size_t len = sizeof(kp);
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len != sizeof(kp))
+        return 0;
+    return (kp.kp_proc.p_flag & P_TRACED) != 0;
+#else
     char buf[4096];
     int fd = open("/proc/self/status", O_RDONLY);
     if (fd < 0)
@@ -12554,8 +12569,8 @@ static int tvm_want_gdb_jit(void)
     buf[n] = 0;
     const char *t = strstr(buf, "TracerPid:");
     return t && atoi(t + sizeof("TracerPid:") - 1) != 0;
-}
 #endif
+}
 
 // What the init task's thread starts with (tvm_start)
 struct tvm_init_arg {
@@ -12819,9 +12834,7 @@ int tvm_start(const char *file, char *const argv[], char *const envp[], const st
     ulinker_setopt(ULINKER_PRINT_CB, (void *)ulinker_print_cb);
     ulinker_setopt(ULINKER_OPS, &ulinker_ops);
     ulinker_setopt(ULINKER_ADD_EXTERNAL_DLINFO, &ulinker_tvm_external_args);
-#if defined(__linux__)
     ulinker_setopt(ULINKER_GDB_JIT, (void *)(long)tvm_want_gdb_jit());
-#endif
 
     // Config mounts. The VFS needs only the global arena, so a bad archive
     // is still reported to the caller before any task exists. A later
@@ -19771,8 +19784,15 @@ FUNCTION_DEFINE2(void *, calloc, size_t, nmemb, size_t, size) {
     void *p = rmem_arena_alloc(ar, total);
     if (NULL == p)
         return NULL;
-    
-    memset(p, 0, total);
+
+    // The arena hands out zeroed objects (fresh mappings, zeroed again when
+    // freed). Clearing a large one anyway made every page of it resident at
+    // once, written or not: V8 callocs its ArrayBuffers and node under TVM
+    // used several times its usual memory (see rmem_zero). Small objects are
+    // still cleared, which costs little and keeps a stray write to a freed
+    // one from reaching a later calloc.
+    if (total < (64 << 10))
+        memset(p, 0, total);
     return p;
 }
 
@@ -19827,6 +19847,38 @@ FUNCTION_DEFINE2(void *, aligned_alloc, size_t, alignment, size_t, size) {
     }
     return tvm_memalign(alignment, size);
 }
+
+/*
+ * The usable size of a block: malloc_size() on Darwin, malloc_usable_size()
+ * on Linux. The host's knows the host's blocks only and answered 0 for every
+ * block from the task's arena. V8 asks it for every buffer it allocates and
+ * uses all of it (zone segments, AllocateAtLeast): with 0, node's parser and
+ * compiler worked in corrupted memory and crashed on their first script. A
+ * block the arena does not own (the host's, a malloc zone's) is the host's to
+ * size, as before.
+ */
+static size_t tvm_usable_size(const void *ptr)
+{
+    struct rmem_arena *ar = current ? arena_for_task(current) : NULL;
+    if (!ar)
+        return 0;
+    tvm_sig_enter();    // the arena's lock (see tvm_calloc)
+    size_t n = rmem_arena_usable_size(ar, ptr);
+    tvm_sig_leave();
+    return n;
+}
+
+#if defined(__APPLE__)
+FUNCTION_DEFINE1(size_t, malloc_size, const void *, ptr) {
+    size_t n = tvm_usable_size(ptr);
+    return n ? n : malloc_size(ptr);
+}
+#elif defined(__linux__)
+FUNCTION_DEFINE1(size_t, malloc_usable_size, void *, ptr) {
+    size_t n = tvm_usable_size(ptr);
+    return n ? n : malloc_usable_size(ptr);
+}
+#endif
 
 FUNCTION_DEFINE1(void *, valloc, size_t, size) {
     return tvm_memalign((size_t)sysconf(_SC_PAGESIZE), size);
