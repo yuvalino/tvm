@@ -9767,6 +9767,12 @@ struct emulator_saved_state_arm64 {
     uint64_t lr;
     uint64_t sp;
     uint64_t pc;
+    // The SIMD/FP registers and flags. Every engine reset (a page-in) and
+    // every nested emulator_call starts the engine from this state, which
+    // without them lost the guest's d8-d15 (callee-saved: a double held
+    // across any call that paged in came back 0) and its flags.
+    uint64_t v[32][2];
+    uint32_t nzcv, fpcr, fpsr;
 };
 
 struct emulator_saved_state_x86_64 {
@@ -10069,6 +10075,18 @@ int emulator_saved_state_from_uc(struct emulator_saved_state *ess, uc_engine *uc
             INFO("uc_reg_read(UC_ARM64_REG_PC) failed: %s", uc_strerror(err));
             goto out;
         }
+        for (int i = 0; i < 32; i++) {
+            if ((err = uc_reg_read(uc, UC_ARM64_REG_Q0 + i, ess->ess_context.arm64.v[i]))) {
+                INFO("uc_reg_read(UC_ARM64_REG_Q%d) failed: %s", i, uc_strerror(err));
+                goto out;
+            }
+        }
+        if ((err = uc_reg_read(uc, UC_ARM64_REG_NZCV, &ess->ess_context.arm64.nzcv)) ||
+            (err = uc_reg_read(uc, UC_ARM64_REG_FPCR, &ess->ess_context.arm64.fpcr)) ||
+            (err = uc_reg_read(uc, UC_ARM64_REG_FPSR, &ess->ess_context.arm64.fpsr))) {
+            INFO("uc_reg_read(NZCV/FPCR/FPSR) failed: %s", uc_strerror(err));
+            goto out;
+        }
     }
     else if (ess->ess_arch == ULARCH_X86_64) {
         if ((err = uc_reg_read(uc, UC_X86_REG_RAX, &ess->ess_context.x86_64.rax))) {
@@ -10176,6 +10194,18 @@ int emulator_saved_state_to_uc(struct emulator_saved_state *ess, uc_engine *uc)
         }
         if ((err = uc_reg_write(uc, UC_ARM64_REG_PC, &ess->ess_context.arm64.pc))) {
             INFO("uc_reg_write(UC_ARM64_REG_PC) failed: %s", uc_strerror(err));
+            goto out;
+        }
+        for (int i = 0; i < 32; i++) {
+            if ((err = uc_reg_write(uc, UC_ARM64_REG_Q0 + i, ess->ess_context.arm64.v[i]))) {
+                INFO("uc_reg_write(UC_ARM64_REG_Q%d) failed: %s", i, uc_strerror(err));
+                goto out;
+            }
+        }
+        if ((err = uc_reg_write(uc, UC_ARM64_REG_NZCV, &ess->ess_context.arm64.nzcv)) ||
+            (err = uc_reg_write(uc, UC_ARM64_REG_FPCR, &ess->ess_context.arm64.fpcr)) ||
+            (err = uc_reg_write(uc, UC_ARM64_REG_FPSR, &ess->ess_context.arm64.fpsr))) {
+            INFO("uc_reg_write(NZCV/FPCR/FPSR) failed: %s", uc_strerror(err));
             goto out;
         }
     }
@@ -10338,6 +10368,18 @@ out:
 struct emulator_call_params {
     uint64_t pc;
     uint64_t arg[EMULATOR_PARAMS_COUNT];
+    // arm64: an upcall from the guest also passes x8 (where an indirect
+    // result goes: a struct returned by value) and v0-v7 (floating-point and
+    // vector arguments), and takes back x1 and v0-v3 (the second half of a
+    // 16-byte result, and floating-point/HFA results) -- see host_call_arm64
+    int full;
+    uint64_t x8;
+    uint64_t v[8][2];
+};
+
+struct emulator_call_result {
+    uint64_t x0, x1;
+    uint64_t v[4][2];
 };
 
 void emulator_call_params_from_saved_state(struct emulator_call_params *params, struct emulator_saved_state *ess)
@@ -10347,6 +10389,9 @@ void emulator_call_params_from_saved_state(struct emulator_call_params *params, 
     params->pc = emulator_saved_state_read_reg(ess, ESS_REG_PC);
     if (ess->ess_arch == ULARCH_ARM64) {
         nonstack_param_count = 8;
+        params->full = 1;
+        params->x8 = ess->ess_context.arm64.x[8];
+        memcpy(params->v, ess->ess_context.arm64.v, sizeof(params->v));
         params->arg[0] = ess->ess_context.arm64.x[0];
         params->arg[1] = ess->ess_context.arm64.x[1];
         params->arg[2] = ess->ess_context.arm64.x[2];
@@ -10610,7 +10655,102 @@ static int emulator_longjmp(jmp_buf env, int val) {
 
 static const uint64_t EMULATOR_CALL_END_LR = 0x0000DEADBEEF4141ULL;
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/*
+ * An upcall from guest code to a host function with the AAPCS64 argument
+ * and result registers the C call below cannot express: x0-x7 and x8 (the
+ * indirect result address), q0-q7, 12 stack words in; x0, x1 and q0-q3 out
+ * (a 16-byte composite, floating-point and HFA/HVA results). Before it, a
+ * guest's sqrt(2.0) went to libm with d0 unset and came back as its argument
+ * (only x0 was copied back), and a struct returned by value got no x8.
+ */
+struct host_call_frame {
+    uint64_t pc;
+    uint64_t x[9];          // x0-x8
+    uint64_t stack[12];
+    uint64_t v[8][2];       // q0-q7
+    uint64_t rx[2];         // out: x0, x1
+    uint64_t rv[4][2];      // out: q0-q3
+};
+_Static_assert(offsetof(struct host_call_frame, x) == 8, "host_call_frame layout");
+_Static_assert(offsetof(struct host_call_frame, stack) == 80, "host_call_frame layout");
+_Static_assert(offsetof(struct host_call_frame, v) == 176, "host_call_frame layout");
+_Static_assert(offsetof(struct host_call_frame, rx) == 304, "host_call_frame layout");
+_Static_assert(offsetof(struct host_call_frame, rv) == 320, "host_call_frame layout");
+
+void tvm_host_call_arm64(struct host_call_frame *f);
+#endif
+
+/*
+ * An emulated program's call of a native function, by plain C call (the
+ * fast path below covers Darwin arm64 calls with the full register state).
+ */
+static uint64_t tvm_host_call_plain(uint64_t pc, const uint64_t *a)
+{
+    uint64_t ret = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                  uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                  uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                  uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))pc)(
+        a[ 0], a[ 1], a[ 2], a[ 3], a[ 4], a[ 5], a[ 6], a[ 7], a[ 8], a[ 9],
+        a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19]);
+    __asm__ volatile("" ::: "memory");
+    return ret;
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".private_extern _tvm_host_call_arm64\n"
+    "_tvm_host_call_arm64:\n"
+    "    stp  x29, x30, [sp, #-16]!\n"
+    "    mov  x29, sp\n"
+    "    stp  x19, x20, [sp, #-16]!\n"
+    "    mov  x19, x0\n"
+    "    sub  sp, sp, #96\n"                 // the stack arguments
+    "    ldp  x9, x10, [x19, #80]\n"
+    "    stp  x9, x10, [sp, #0]\n"
+    "    ldp  x9, x10, [x19, #96]\n"
+    "    stp  x9, x10, [sp, #16]\n"
+    "    ldp  x9, x10, [x19, #112]\n"
+    "    stp  x9, x10, [sp, #32]\n"
+    "    ldp  x9, x10, [x19, #128]\n"
+    "    stp  x9, x10, [sp, #48]\n"
+    "    ldp  x9, x10, [x19, #144]\n"
+    "    stp  x9, x10, [sp, #64]\n"
+    "    ldp  x9, x10, [x19, #160]\n"
+    "    stp  x9, x10, [sp, #80]\n"
+    "    ldp  q0, q1, [x19, #176]\n"
+    "    ldp  q2, q3, [x19, #208]\n"
+    "    ldp  q4, q5, [x19, #240]\n"
+    "    ldp  q6, q7, [x19, #272]\n"
+    "    ldp  x0, x1, [x19, #8]\n"
+    "    ldp  x2, x3, [x19, #24]\n"
+    "    ldp  x4, x5, [x19, #40]\n"
+    "    ldp  x6, x7, [x19, #56]\n"
+    "    ldr  x8, [x19, #72]\n"
+    "    ldr  x16, [x19, #0]\n"
+    "    blr  x16\n"
+    "    add  sp, sp, #96\n"
+    "    stp  x0, x1, [x19, #304]\n"
+    "    stp  q0, q1, [x19, #320]\n"
+    "    stp  q2, q3, [x19, #352]\n"
+    "    ldp  x19, x20, [sp], #16\n"
+    "    ldp  x29, x30, [sp], #16\n"
+    "    ret\n"
+);
+#endif
+
+static int emulator_call_ex_res(struct ulinker_dladdr_info *pcinfo, struct emulator_call_params *params,
+                                uint64_t *out_ret, struct emulator_call_result *out_res);
+
 int emulator_call_ex(struct ulinker_dladdr_info *pcinfo, struct emulator_call_params *params, uint64_t *out_ret)
+{
+    return emulator_call_ex_res(pcinfo, params, out_ret, NULL);
+}
+
+static int emulator_call_ex_res(struct ulinker_dladdr_info *pcinfo, struct emulator_call_params *params,
+                                uint64_t *out_ret, struct emulator_call_result *out_res)
 {
     int r = 1;
     int emu_deferred = 0;  // did we enter the emulated path (and bump tvm_emu_call_depth)?
@@ -10629,18 +10769,34 @@ int emulator_call_ex(struct ulinker_dladdr_info *pcinfo, struct emulator_call_pa
 
 
     // fast path: upcall to host
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (!pcinfo->udli_femu && params->full) {
+        struct host_call_frame f;
+        f.pc = params->pc;
+        memcpy(f.x, params->arg, 8 * sizeof(uint64_t));
+        f.x[8] = params->x8;
+        memcpy(f.stack, &params->arg[8], sizeof(f.stack));
+        memcpy(f.v, params->v, sizeof(f.v));
+        tvm_host_call_arm64(&f);
+        if (out_ret)
+            *out_ret = f.rx[0];
+        if (out_res) {
+            out_res->x0 = f.rx[0];
+            out_res->x1 = f.rx[1];
+            memcpy(out_res->v, f.rv, sizeof(out_res->v));
+        }
+        r = 0;
+        goto out;
+    }
+#endif
     if (!pcinfo->udli_femu) {
-        uint64_t ret = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-                                  uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-                                  uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-                                  uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))params->pc)(
-            params->arg[ 0], params->arg[ 1], params->arg[ 2], params->arg[ 3], params->arg[ 4],
-            params->arg[ 5], params->arg[ 6], params->arg[ 7], params->arg[ 8], params->arg[ 9],
-            params->arg[10], params->arg[11], params->arg[12], params->arg[13], params->arg[14],
-            params->arg[15], params->arg[16], params->arg[17], params->arg[18], params->arg[19]
-        );
+        uint64_t ret = tvm_host_call_plain(params->pc, params->arg);
         if (out_ret)
             *out_ret = ret;
+        if (out_res) {
+            memset(out_res, 0, sizeof(*out_res));
+            out_res->x0 = ret;
+        }
         r = 0;
         goto out;
     }
@@ -10705,7 +10861,8 @@ int emulator_call_ex(struct ulinker_dladdr_info *pcinfo, struct emulator_call_pa
 
         if (ess->ess_intr == ESS_INTR_MEM) {
             if (ess->ess_intr_memtype != UC_MEM_FETCH_PROT && ess->ess_intr_memtype != UC_MEM_FETCH_UNMAPPED) {
-                INFO("ess->ess_intr_memtype %d != UC_MEM_FETCH_PROT/UNMAPPED at %p", ess->ess_intr_memtype, (void *)ess->ess_intr_addr);
+                INFO("ess->ess_intr_memtype %d != UC_MEM_FETCH_PROT/UNMAPPED at %p (pc %p)", ess->ess_intr_memtype,
+                     (void *)ess->ess_intr_addr, (void *)emulator_saved_state_read_reg(ess, ESS_REG_PC));
                 raise(SIGSEGV);
             }
 
@@ -10715,6 +10872,14 @@ int emulator_call_ex(struct ulinker_dladdr_info *pcinfo, struct emulator_call_pa
                 r = 0;
                 if (out_ret)
                     *out_ret = emulator_saved_state_read_reg(ess, ESS_REG_RET);
+                if (out_res) {
+                    memset(out_res, 0, sizeof(*out_res));
+                    out_res->x0 = emulator_saved_state_read_reg(ess, ESS_REG_RET);
+                    if (ess->ess_arch == ULARCH_ARM64) {
+                        out_res->x1 = ess->ess_context.arm64.x[1];
+                        memcpy(out_res->v, ess->ess_context.arm64.v, sizeof(out_res->v));
+                    }
+                }
                 goto out;
             }
 
@@ -10740,8 +10905,9 @@ int emulator_call_ex(struct ulinker_dladdr_info *pcinfo, struct emulator_call_pa
                     // own signals until it returns. Drop our deferral for the
                     // duration; the callee re-establishes its own if emulated.
                     uint64_t fault_ret;
+                    struct emulator_call_result fault_res;
                     tvm_emu_call_depth--;
-                    int __call_err = emulator_call_ex(&fault_info, &fault_params, &fault_ret);
+                    int __call_err = emulator_call_ex_res(&fault_info, &fault_params, &fault_ret, &fault_res);
                     tvm_emu_call_depth++;
                     if (0 != __call_err)
                         goto out;
@@ -10754,6 +10920,10 @@ int emulator_call_ex(struct ulinker_dladdr_info *pcinfo, struct emulator_call_pa
                     ec->ec_curr_engine = ee;
 
                     emulator_saved_state_write_reg(ess, ESS_REG_RET, fault_ret);
+                    if (ess->ess_arch == ULARCH_ARM64 && fault_params.full) {
+                        ess->ess_context.arm64.x[1] = fault_res.x1;
+                        memcpy(ess->ess_context.arm64.v, fault_res.v, sizeof(fault_res.v));
+                    }
                     emulator_saved_state_write_reg(ess, ESS_REG_PC, ess->ess_fault_lr);
                     continue;
                 }
