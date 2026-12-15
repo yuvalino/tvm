@@ -63,7 +63,10 @@
 #include <sys/param.h>
 #include <sys/mount.h>
 #include <sys/fileport.h>
+#include <mach-o/dyld.h>
+#include <crt_externs.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <spawn.h>
 #include <sys/sysctl.h>
 #elif defined(__linux__)
 #include <pty.h>
@@ -375,6 +378,7 @@ VMDECL(execve)
 VMDECL(execvp)
 VMDECL(exit)
 VMDECL(faccessat)
+VMDECL(fchdir)
 VMDECL(fclose)
 VMDECL(fcntl)
 VMDECL(fdopen)
@@ -1609,6 +1613,11 @@ static int stat_access(const struct stat *st, int mode)
 struct task_data {
     char **__environ;
 
+    // what _NSGetArgc/_NSGetArgv/_NSGetProgname hand out (Darwin)
+    int    argc;
+    char **argv;
+    char  *progname;
+
     char  *optarg;
     int    optind, opterr, optopt, optpos, optreset;
 
@@ -1695,6 +1704,7 @@ struct task {
     pid_t tsk_sid;
     pid_t tsk_pgid;
     char tsk_comm[16];
+    char tsk_exe[PATH_MAX];  // absolute path of the image execve() loaded ("" before the first)
     struct rmem_arena *tsk_ar;
     struct ulinker *tsk_linker;
     char tsk_cwd[PATH_MAX];
@@ -2449,6 +2459,7 @@ static struct task *taskalloc()
     t->tsk_sid = current->tsk_sid;
     t->tsk_pgid = current->tsk_pgid;
     t->tsk_state = current->tsk_state & TS_CTTY;
+    memcpy(t->tsk_exe, current->tsk_exe, sizeof(t->tsk_exe));
     memcpy(t->tsk_comm, current->tsk_comm, sizeof(t->tsk_comm));
     memcpy(&t->tsk_exits, &current->tsk_exits, sizeof(t->tsk_exits));
     memcpy(&t->tsk_exit_args, &current->tsk_exit_args, sizeof(t->tsk_exit_args));
@@ -12371,6 +12382,12 @@ static void *ulinker_call(void *arg, void *addr) {
     return (void *)ret;
 }
 
+#if TARGET_OS_IPHONE
+static int tvm_spawn_fa_addchdir(posix_spawn_file_actions_t *fa, const char *path);
+static int tvm_spawn_fa_addfchdir(posix_spawn_file_actions_t *fa, int fd);
+static int tvm_spawnattr_noop(const posix_spawnattr_t *attr);
+#endif
+
 // Dependencies (ulinker.c): the host's dlopen for the system libraries a
 // guest image depends on. dlopen
 // is not interposed, so this is the host's; RTLD_GLOBAL makes the library's
@@ -12443,6 +12460,15 @@ static void *ulinker_external_dlsym(void *arg, const char *s, int emu)
     if (0 == strcmp(base, "optind"))   return &current->tsk_data->optind;
     if (0 == strcmp(base, "opterr"))   return &current->tsk_data->opterr;
     if (0 == strcmp(base, "optopt"))   return &current->tsk_data->optopt;
+
+#if TARGET_OS_IPHONE
+    if (0 == strcmp(base, "posix_spawn_file_actions_addchdir_np") ||
+        0 == strcmp(base, "posix_spawn_file_actions_addchdir"))           return &tvm_spawn_fa_addchdir;
+    if (0 == strcmp(base, "posix_spawn_file_actions_addfchdir_np") ||
+        0 == strcmp(base, "posix_spawn_file_actions_addfchdir"))          return &tvm_spawn_fa_addfchdir;
+    if (0 == strcmp(base, "posix_spawnattr_setnosmt_np") ||
+        0 == strcmp(base, "posix_spawnattr_set_csm_np"))                  return &tvm_spawnattr_noop;
+#endif
 
     if (0 == strcmp(base, "__environ"))  return &current->tsk_data->__environ;
     if (0 == strcmp(base, "environ"))    return &current->tsk_data->__environ;
@@ -17851,6 +17877,57 @@ FUNCTION_DEFINE0(const char *, getprogname) {
     return current->tsk_comm;
 }
 
+// The executable path is per task too: dyld's answer is the host process's
+// (tvm, or the app), and programs that locate themselves through it (Python
+// sets sys.executable and finds its prefix from it) would find the host's.
+// Before the task's first execve() there is no image of its own; give the
+// host's then.
+FUNCTION_DEFINE2(int, _NSGetExecutablePath, char *, buf, uint32_t *, bufsize) {
+    if (!current->tsk_exe[0])
+        return _NSGetExecutablePath(buf, bufsize);
+    uint32_t need = (uint32_t)strlen(current->tsk_exe) + 1;
+    if (*bufsize < need) {
+        *bufsize = need;
+        return -1;
+    }
+    memcpy(buf, current->tsk_exe, need);
+    return 0;
+}
+
+/*
+ * The program's arguments, environment and name as crt_externs.h hands them
+ * out: the host's were tvm's own. Rust's std::env::args() reads them so (on
+ * Darwin it never sees main's arguments): ripgrep took tvm's argv[1], its
+ * own path, for the pattern. Before the task's first execve() (no program
+ * of its own yet) they are the host's.
+ */
+FUNCTION_DEFINE0(int *, _NSGetArgc) {
+    if (!current->tsk_data || !current->tsk_data->argv)
+        return _NSGetArgc();
+    return &current->tsk_data->argc;
+}
+
+FUNCTION_DEFINE0(char ***, _NSGetArgv) {
+    if (!current->tsk_data || !current->tsk_data->argv)
+        return _NSGetArgv();
+    return &current->tsk_data->argv;
+}
+
+FUNCTION_DEFINE0(char ***, _NSGetEnviron) {
+    if (!current->tsk_data || !current->tsk_relocs.__environ)
+        return _NSGetEnviron();
+    return current->tsk_relocs.__environ;
+}
+
+FUNCTION_DEFINE0(char **, _NSGetProgname) {
+    if (!current->tsk_data || !current->tsk_data->progname)
+        return _NSGetProgname();
+    // this task's name: a fork child's copy of tsk_data pointed at its
+    // parent's, which goes when the parent is reaped
+    current->tsk_data->progname = current->tsk_comm;
+    return &current->tsk_data->progname;
+}
+
 FUNCTION_DEFINE_VOID1(setprogname, const char *, name) {
     const char *base = strrchr(name, '/');
     base = base ? base + 1 : name;
@@ -19020,21 +19097,52 @@ do_exec:
     // These copies stay in this frame, below thr_fork_fp, for the program's
     // whole life, so every fork it does copies and fixes them up: zero-pad
     // them (see tvm_alloca_zero).
-    char **new_argv = alloca(sizeof(char *) * (argc + 1));
+    //
+    // The strings are laid out as a kernel lays them out: one block, the
+    // arguments' in order, end to end, then the environment's. Programs rely
+    // on it: libuv's uv_setup_args takes the arguments to span argv[0] to the
+    // end of the last one, which it then overwrites with the process title
+    // (node's process.title). Each string had an alloca of its own, so they
+    // ran downwards: that span came out negative, and setting the title
+    // overwrote the stack above argv[0] -- the program's environment array
+    // among it (Claude Code on node died in getenv("TZ")).
+    static const char exec_path_key[] = "executable_path=";
+    size_t strings = sizeof(exec_path_key) + strlen(pathname);
+    for (int i = 0; i < argc; i++)
+        strings += strlen(argv[i]) + 1;
+    for (int i = 0; i < envc; i++)
+        strings += strlen(envp[i]) + 1;
+    char *block = tvm_alloca_zero(strings);
+
+    // The arrays too are one, as the kernel hands them to dyld: argv, NULL,
+    // envp, NULL, then the "apple" strings (executable_path=), NULL. Go's
+    // runtime takes argc and argv alone and finds the environment and the
+    // apple strings past argv's NULL (rt0_darwin_arm64.s): with an array of
+    // their own each, it read what followed argv and crashed in its first
+    // instructions (opencode's TUI).
+    char **vec = alloca(sizeof(char *) * (argc + 1 + envc + 1 + 2));
+    char **new_argv = vec;
     for (int i = 0; i < argc; i++) {
         size_t len = strlen(argv[i]) + 1;
-        new_argv[i] = tvm_alloca_zero(len);
-        memcpy(new_argv[i], argv[i], len);
+        new_argv[i] = block;
+        memcpy(block, argv[i], len);
+        block += len;
     }
     new_argv[argc] = NULL;
 
-    char **new_envp = alloca(sizeof(char *) * (envc + 1));
+    char **new_envp = vec + argc + 1;
     for (int i = 0; i < envc; i++) {
         size_t len = strlen(envp[i]) + 1;
-        new_envp[i] = tvm_alloca_zero(len);
-        memcpy(new_envp[i], envp[i], len);
+        new_envp[i] = block;
+        memcpy(block, envp[i], len);
+        block += len;
     }
     new_envp[envc] = NULL;
+
+    char **apple = new_envp + envc + 1;
+    apple[0] = block;
+    strcpy(stpcpy(block, exec_path_key), pathname);
+    apple[1] = NULL;
 
     argv = new_argv;
     envp = new_envp;
@@ -19129,6 +19237,7 @@ do_exec:
     else
         basename++;
     task_lock(current);
+    snprintf(current->tsk_exe, sizeof(current->tsk_exe), "%s", pathname);
     memset(current->tsk_comm, 0, sizeof(current->tsk_comm));
     strncpy(current->tsk_comm, basename, sizeof(current->tsk_comm) - 1);
     memset(&current->tsk_exits, 0, sizeof(current->tsk_exits));
@@ -19201,6 +19310,9 @@ do_exec:
     // re-initialize tvm data section
     memset(current->tsk_data, 0, sizeof(*current->tsk_data));
     *current->tsk_relocs.__environ = new_envp;
+    current->tsk_data->argc = argc;
+    current->tsk_data->argv = (char **)argv;   // new_argv, the copies above
+    current->tsk_data->progname = current->tsk_comm;
     *current->tsk_relocs.optind = 1;
     *current->tsk_relocs.opterr = 1;
     current->tsk_data->optreset = 0;
@@ -19209,7 +19321,8 @@ do_exec:
                   (uint64_t)argc,
                   (uint64_t)argv,
                   (uint64_t)envp,
-                0, 0, 0);
+                  (uint64_t)apple,
+                0, 0);
     if (callerr)
         VMCALL(printf, "execve emulator_call failed!\n");
 
@@ -19441,6 +19554,583 @@ FUNCTION_DEFINE1(int, system, const char *, command) {
 
     return status;
 }
+
+#if defined(__APPLE__)
+/*
+ * posix_spawn(3) and posix_spawnp(3), with their file actions and
+ * attributes. These were not interposed: the host's started a real host
+ * process outside the VM. They are a fork and an exec in the child, but the
+ * child runs only TVM's code until the exec, on copies of the path, argv and
+ * envp made in TVM's own heap before the fork. A native C++ program's heap
+ * is largely the host's malloc (operator new is the host libc++abi's), which
+ * fork neither copies nor relocates: clang's driver, forking to run the
+ * linker, freed the argv its child was still copying (LLVM's
+ * llvm::sys::Execute returns before the child execs). The parent returns
+ * once the child has exec'd -- a pipe closed on exec, which carries the
+ * child's errno when it did not -- as from the kernel's posix_spawn.
+ *
+ * Darwin's posix_spawn_file_actions_t and posix_spawnattr_t are pointers to
+ * libc-private structures; here they point to TVM's (in the task's heap, so
+ * a fork copies them as it would the host's), tagged so that one the host's
+ * functions made (outside the VM) is told apart: EINVAL. The _np attribute
+ * setters take TVM's structure too, and ignore what has no meaning here
+ * (Mach ports, architecture preferences).
+ */
+#define TVM_SPAWN_FA_MAGIC   0x54564d46u   /* "TVMF" */
+#define TVM_SPAWN_ATTR_MAGIC 0x54564d41u   /* "TVMA" */
+
+enum { SFA_OPEN, SFA_CLOSE, SFA_DUP2, SFA_INHERIT, SFA_CHDIR, SFA_FCHDIR };
+
+struct tvm_spawn_action {
+    int kind;
+    int fd;         // the descriptor acted on (the target of OPEN and DUP2)
+    int srcfd;      // DUP2's source
+    int oflag;
+    mode_t mode;
+    char *path;     // OPEN, CHDIR
+};
+
+struct tvm_spawn_file_actions {
+    uint32_t magic;
+    int count;
+    struct tvm_spawn_action *acts;
+};
+
+struct tvm_spawnattr {
+    uint32_t magic;
+    short flags;
+    pid_t pgroup;
+    sigset_t sigmask;
+    sigset_t sigdefault;
+};
+
+static void *spawn_alloc(size_t size)
+{
+    tvm_sig_enter();    // the arena's lock (see tvm_calloc)
+    void *p = rmem_arena_alloc(arena_for_task(current), size);
+    tvm_sig_leave();
+    return p;
+}
+
+static void spawn_free(void *p)
+{
+    if (!p)
+        return;
+    tvm_sig_enter();
+    rmem_arena_free(arena_for_task(current), p);
+    tvm_sig_leave();
+}
+
+static struct tvm_spawn_file_actions *spawn_fa(const posix_spawn_file_actions_t *fa)
+{
+    struct tvm_spawn_file_actions *a = fa ? (struct tvm_spawn_file_actions *)*fa : NULL;
+    return a && a->magic == TVM_SPAWN_FA_MAGIC ? a : NULL;
+}
+
+static struct tvm_spawnattr *spawn_attr(const posix_spawnattr_t *attr)
+{
+    struct tvm_spawnattr *a = attr ? (struct tvm_spawnattr *)*attr : NULL;
+    return a && a->magic == TVM_SPAWN_ATTR_MAGIC ? a : NULL;
+}
+
+FUNCTION_DEFINE1(int, posix_spawn_file_actions_init, posix_spawn_file_actions_t *, fa) {
+    struct tvm_spawn_file_actions *a = spawn_alloc(sizeof(*a));
+    if (!a)
+        return ENOMEM;
+    memset(a, 0, sizeof(*a));
+    a->magic = TVM_SPAWN_FA_MAGIC;
+    *fa = a;
+    return 0;
+}
+
+FUNCTION_DEFINE1(int, posix_spawn_file_actions_destroy, posix_spawn_file_actions_t *, fa) {
+    struct tvm_spawn_file_actions *a = spawn_fa(fa);
+    if (!a)
+        return EINVAL;
+    for (int i = 0; i < a->count; i++)
+        spawn_free(a->acts[i].path);
+    spawn_free(a->acts);
+    a->magic = 0;
+    spawn_free(a);
+    *fa = NULL;
+    return 0;
+}
+
+static int spawn_fa_add(const posix_spawn_file_actions_t *fa, int kind, int fd, int srcfd,
+                        int oflag, mode_t mode, const char *path)
+{
+    struct tvm_spawn_file_actions *a = spawn_fa(fa);
+    if (!a)
+        return EINVAL;
+    if (fd < 0 || fd >= MAX_FILES || srcfd < 0 || srcfd >= MAX_FILES)
+        return EBADF;
+    struct tvm_spawn_action *acts = spawn_alloc(sizeof(*acts) * (a->count + 1));
+    if (!acts)
+        return ENOMEM;
+    char *p = NULL;
+    if (path) {
+        size_t len = strlen(path) + 1;
+        if (!(p = spawn_alloc(len))) {
+            spawn_free(acts);
+            return ENOMEM;
+        }
+        memcpy(p, path, len);
+    }
+    if (a->count)
+        memcpy(acts, a->acts, sizeof(*acts) * a->count);
+    spawn_free(a->acts);
+    acts[a->count] = (struct tvm_spawn_action){
+        .kind = kind, .fd = fd, .srcfd = srcfd, .oflag = oflag, .mode = mode, .path = p };
+    a->acts = acts;
+    a->count++;
+    return 0;
+}
+
+FUNCTION_DEFINE5(int, posix_spawn_file_actions_addopen, posix_spawn_file_actions_t * __restrict, fa,
+                 int, fd, const char * __restrict, path, int, oflag, mode_t, mode) {
+    return spawn_fa_add(fa, SFA_OPEN, fd, 0, oflag, mode, path);
+}
+
+FUNCTION_DEFINE2(int, posix_spawn_file_actions_addclose, posix_spawn_file_actions_t *, fa, int, fd) {
+    return spawn_fa_add(fa, SFA_CLOSE, fd, 0, 0, 0, NULL);
+}
+
+FUNCTION_DEFINE3(int, posix_spawn_file_actions_adddup2, posix_spawn_file_actions_t *, fa, int, fd, int, newfd) {
+    return spawn_fa_add(fa, SFA_DUP2, newfd, fd, 0, 0, NULL);
+}
+
+FUNCTION_DEFINE2(int, posix_spawn_file_actions_addinherit_np, posix_spawn_file_actions_t *, fa, int, fd) {
+    return spawn_fa_add(fa, SFA_INHERIT, fd, 0, 0, 0, NULL);
+}
+
+#if TARGET_OS_IPHONE
+/*
+ * iOS's SDK has these as unavailable, so they are not interposed by name
+ * here; ulinker_external_dlsym binds them instead, for an import and for a
+ * dlsym() alike. libuv looks posix_spawn_file_actions_addchdir_np up at run
+ * time (node's child_process with a cwd): it got the host's, which took
+ * TVM's file actions for its own and wrote over them, and the next action
+ * added crashed the app.
+ */
+static int tvm_spawn_fa_addchdir(posix_spawn_file_actions_t *fa, const char *path) {
+    return spawn_fa_add(fa, SFA_CHDIR, 0, 0, 0, 0, path);
+}
+
+static int tvm_spawn_fa_addfchdir(posix_spawn_file_actions_t *fa, int fd) {
+    return spawn_fa_add(fa, SFA_FCHDIR, fd, 0, 0, 0, NULL);
+}
+
+static int tvm_spawnattr_noop(const posix_spawnattr_t *attr) {
+    return spawn_attr(attr) ? 0 : EINVAL;
+}
+#else
+FUNCTION_DEFINE2(int, posix_spawn_file_actions_addchdir_np, posix_spawn_file_actions_t *, fa, const char * __restrict, path) {
+    return spawn_fa_add(fa, SFA_CHDIR, 0, 0, 0, 0, path);
+}
+
+FUNCTION_DEFINE2(int, posix_spawn_file_actions_addfchdir_np, posix_spawn_file_actions_t *, fa, int, fd) {
+    return spawn_fa_add(fa, SFA_FCHDIR, fd, 0, 0, 0, NULL);
+}
+
+FUNCTION_DEFINE2(int, posix_spawn_file_actions_addchdir, posix_spawn_file_actions_t *, fa, const char * __restrict, path) {
+    return spawn_fa_add(fa, SFA_CHDIR, 0, 0, 0, 0, path);
+}
+
+FUNCTION_DEFINE2(int, posix_spawn_file_actions_addfchdir, posix_spawn_file_actions_t *, fa, int, fd) {
+    return spawn_fa_add(fa, SFA_FCHDIR, fd, 0, 0, 0, NULL);
+}
+#endif
+
+FUNCTION_DEFINE1(int, posix_spawnattr_init, posix_spawnattr_t *, attr) {
+    struct tvm_spawnattr *a = spawn_alloc(sizeof(*a));
+    if (!a)
+        return ENOMEM;
+    memset(a, 0, sizeof(*a));
+    a->magic = TVM_SPAWN_ATTR_MAGIC;
+    sigemptyset(&a->sigmask);
+    sigemptyset(&a->sigdefault);
+    *attr = a;
+    return 0;
+}
+
+FUNCTION_DEFINE1(int, posix_spawnattr_destroy, posix_spawnattr_t *, attr) {
+    struct tvm_spawnattr *a = spawn_attr(attr);
+    if (!a)
+        return EINVAL;
+    a->magic = 0;
+    spawn_free(a);
+    *attr = NULL;
+    return 0;
+}
+
+// The flags TVM implements; a request for another (START_SUSPENDED, the
+// scheduler, ...) fails rather than being silently dropped.
+#define TVM_SPAWN_FLAGS (POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | \
+                         POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETEXEC | POSIX_SPAWN_SETSID | \
+                         POSIX_SPAWN_CLOEXEC_DEFAULT)
+
+FUNCTION_DEFINE2(int, posix_spawnattr_setflags, posix_spawnattr_t *, attr, short, flags) {
+    struct tvm_spawnattr *a = spawn_attr(attr);
+    if (!a)
+        return EINVAL;
+    if ((unsigned short)flags & ~(unsigned short)TVM_SPAWN_FLAGS)
+        return ENOTSUP;
+    a->flags = flags;
+    return 0;
+}
+
+FUNCTION_DEFINE2(int, posix_spawnattr_getflags, const posix_spawnattr_t * __restrict, attr, short * __restrict, flags) {
+    struct tvm_spawnattr *a = spawn_attr(attr);
+    if (!a)
+        return EINVAL;
+    *flags = a->flags;
+    return 0;
+}
+
+FUNCTION_DEFINE2(int, posix_spawnattr_setpgroup, posix_spawnattr_t *, attr, pid_t, pgroup) {
+    struct tvm_spawnattr *a = spawn_attr(attr);
+    if (!a)
+        return EINVAL;
+    a->pgroup = pgroup;
+    return 0;
+}
+
+FUNCTION_DEFINE2(int, posix_spawnattr_getpgroup, const posix_spawnattr_t * __restrict, attr, pid_t * __restrict, pgroup) {
+    struct tvm_spawnattr *a = spawn_attr(attr);
+    if (!a)
+        return EINVAL;
+    *pgroup = a->pgroup;
+    return 0;
+}
+
+FUNCTION_DEFINE2(int, posix_spawnattr_setsigmask, posix_spawnattr_t * __restrict, attr, const sigset_t * __restrict, mask) {
+    struct tvm_spawnattr *a = spawn_attr(attr);
+    if (!a)
+        return EINVAL;
+    a->sigmask = *mask;
+    return 0;
+}
+
+FUNCTION_DEFINE2(int, posix_spawnattr_getsigmask, const posix_spawnattr_t * __restrict, attr, sigset_t * __restrict, mask) {
+    struct tvm_spawnattr *a = spawn_attr(attr);
+    if (!a)
+        return EINVAL;
+    *mask = a->sigmask;
+    return 0;
+}
+
+FUNCTION_DEFINE2(int, posix_spawnattr_setsigdefault, posix_spawnattr_t * __restrict, attr, const sigset_t * __restrict, def) {
+    struct tvm_spawnattr *a = spawn_attr(attr);
+    if (!a)
+        return EINVAL;
+    a->sigdefault = *def;
+    return 0;
+}
+
+FUNCTION_DEFINE2(int, posix_spawnattr_getsigdefault, const posix_spawnattr_t * __restrict, attr, sigset_t * __restrict, def) {
+    struct tvm_spawnattr *a = spawn_attr(attr);
+    if (!a)
+        return EINVAL;
+    *def = a->sigdefault;
+    return 0;
+}
+
+// Architecture preferences: there is one architecture. The preference is
+// accepted and read back as "any".
+FUNCTION_DEFINE4(int, posix_spawnattr_setbinpref_np, posix_spawnattr_t * __restrict, attr,
+                 size_t, count, cpu_type_t * __restrict, pref, size_t * __restrict, ocount) {
+    if (!spawn_attr(attr))
+        return EINVAL;
+    if (ocount)
+        *ocount = count;
+    return 0;
+}
+
+FUNCTION_DEFINE4(int, posix_spawnattr_getbinpref_np, const posix_spawnattr_t * __restrict, attr,
+                 size_t, count, cpu_type_t * __restrict, pref, size_t * __restrict, ocount) {
+    if (!spawn_attr(attr))
+        return EINVAL;
+    if (ocount)
+        *ocount = 0;
+    return 0;
+}
+
+FUNCTION_DEFINE5(int, posix_spawnattr_setarchpref_np, posix_spawnattr_t * __restrict, attr,
+                 size_t, count, cpu_type_t * __restrict, pref, cpu_subtype_t * __restrict, subpref,
+                 size_t * __restrict, ocount) {
+    if (!spawn_attr(attr))
+        return EINVAL;
+    if (ocount)
+        *ocount = count;
+    return 0;
+}
+
+FUNCTION_DEFINE5(int, posix_spawnattr_getarchpref_np, const posix_spawnattr_t * __restrict, attr,
+                 size_t, count, cpu_type_t * __restrict, pref, cpu_subtype_t * __restrict, subpref,
+                 size_t * __restrict, ocount) {
+    if (!spawn_attr(attr))
+        return EINVAL;
+    if (ocount)
+        *ocount = 0;
+    return 0;
+}
+
+// Mach ports and CPU security mitigations: no meaning for a task. Accepted.
+FUNCTION_DEFINE2(int, posix_spawnattr_setauditsessionport_np, posix_spawnattr_t * __restrict, attr, mach_port_t, port) {
+    return spawn_attr(attr) ? 0 : EINVAL;
+}
+
+FUNCTION_DEFINE5(int, posix_spawnattr_setexceptionports_np, posix_spawnattr_t * __restrict, attr,
+                 exception_mask_t, mask, mach_port_t, port, exception_behavior_t, behavior,
+                 thread_state_flavor_t, flavor) {
+    return spawn_attr(attr) ? 0 : EINVAL;
+}
+
+FUNCTION_DEFINE3(int, posix_spawnattr_setspecialport_np, posix_spawnattr_t * __restrict, attr,
+                 mach_port_t, port, int, which) {
+    return spawn_attr(attr) ? 0 : EINVAL;
+}
+
+#if !TARGET_OS_IPHONE
+FUNCTION_DEFINE1(int, posix_spawnattr_setnosmt_np, const posix_spawnattr_t * __restrict, attr) {
+    return spawn_attr(attr) ? 0 : EINVAL;
+}
+
+FUNCTION_DEFINE2(int, posix_spawnattr_set_csm_np, const posix_spawnattr_t * __restrict, attr, uint32_t, flags) {
+    return spawn_attr(attr) ? 0 : EINVAL;
+}
+#endif
+
+// A NULL-terminated vector deep-copied into one block of TVM's heap.
+static char **spawn_copy_vector(char * const *v)
+{
+    size_t n = 0, bytes = 0;
+    for (; v && v[n]; n++)
+        bytes += strlen(v[n]) + 1;
+    char **out = kalloc(sizeof(char *) * (n + 1) + bytes);
+    if (!out)
+        return NULL;
+    char *s = (char *)(out + n + 1);
+    for (size_t i = 0; i < n; i++) {
+        size_t len = strlen(v[i]) + 1;
+        memcpy(s, v[i], len);
+        out[i] = s;
+        s += len;
+    }
+    out[n] = NULL;
+    return out;
+}
+
+// The child's side, up to the exec: the attributes, then the file actions
+// in order. Returns an errno.
+static int spawn_child_setup(const struct tvm_spawn_file_actions *fa, const struct tvm_spawnattr *at)
+{
+    short flags = at ? at->flags : 0;
+
+    if (flags & POSIX_SPAWN_SETSID) {
+        if (-1 == VMCALL(setsid))
+            return errno;
+    }
+    if (flags & POSIX_SPAWN_SETPGROUP) {
+        if (-1 == VMCALL(setpgid, 0, at->pgroup))
+            return errno;
+    }
+    if (flags & POSIX_SPAWN_SETSIGDEF) {
+        struct sigaction dfl = { .sa_handler = SIG_DFL };
+        for (int sig = 1; sig < MAX_SIGNALS; sig++)
+            if (sig != SIGKILL && sig != SIGSTOP && sigismember(&at->sigdefault, sig) == 1)
+                VMCALL(sigaction, sig, &dfl, NULL);
+    }
+    if (flags & POSIX_SPAWN_SETSIGMASK) {
+        if (-1 == VMCALL(sigprocmask, SIG_SETMASK, &at->sigmask, NULL))
+            return errno;
+    }
+
+    // the descriptors the actions name, which POSIX_SPAWN_CLOEXEC_DEFAULT keeps
+    unsigned char keep[MAX_FILES];
+    memset(keep, 0, sizeof(keep));
+
+    for (int i = 0; fa && i < fa->count; i++) {
+        const struct tvm_spawn_action *a = &fa->acts[i];
+        switch (a->kind) {
+        case SFA_OPEN: {
+            int fd = VMCALL(open, a->path, a->oflag, a->mode);
+            if (fd == -1)
+                return errno;
+            if (fd != a->fd) {
+                if (-1 == VMCALL(dup2, fd, a->fd)) {
+                    int e = errno;
+                    VMCALL(close, fd);
+                    return e;
+                }
+                VMCALL(close, fd);
+            }
+            keep[a->fd] = 1;
+            break;
+        }
+        case SFA_CLOSE:
+            // POSIX lets an implementation fail on a descriptor that is not
+            // open; Linux and Darwin's libc ignore it, and so does this
+            VMCALL(close, a->fd);
+            keep[a->fd] = 0;
+            break;
+        case SFA_DUP2:
+            if (a->srcfd == a->fd) {
+                // dup2 to itself leaves FD_CLOEXEC set: POSIX says clear it
+                int fl = VMCALL(fcntl, a->fd, F_GETFD);
+                if (fl == -1 || -1 == VMCALL(fcntl, a->fd, F_SETFD, fl & ~FD_CLOEXEC))
+                    return errno;
+            } else if (-1 == VMCALL(dup2, a->srcfd, a->fd)) {
+                return errno;
+            }
+            keep[a->fd] = 1;
+            break;
+        case SFA_INHERIT: {
+            int fl = VMCALL(fcntl, a->fd, F_GETFD);
+            if (fl == -1 || -1 == VMCALL(fcntl, a->fd, F_SETFD, fl & ~FD_CLOEXEC))
+                return errno;
+            keep[a->fd] = 1;
+            break;
+        }
+        case SFA_CHDIR:
+            if (-1 == VMCALL(chdir, a->path))
+                return errno;
+            break;
+        case SFA_FCHDIR:
+            if (-1 == VMCALL(fchdir, a->fd))
+                return errno;
+            break;
+        }
+    }
+
+    if (flags & POSIX_SPAWN_CLOEXEC_DEFAULT) {
+        for (int fd = 0; fd < MAX_FILES; fd++) {
+            if (keep[fd])
+                continue;
+            int fl = VMCALL(fcntl, fd, F_GETFD);
+            if (fl != -1)
+                VMCALL(fcntl, fd, F_SETFD, fl | FD_CLOEXEC);
+        }
+    }
+    return 0;
+}
+
+static int spawn_exec(const char *path, char * const *argv, char * const *envp, int search)
+{
+    if (search)
+        tvm_execvpe(path, argv, envp);
+    else
+        VMCALL(execve, path, argv, envp);
+    return errno;
+}
+
+static int tvm_spawn(pid_t *pidp, const char *path, const posix_spawn_file_actions_t *fap,
+                     const posix_spawnattr_t *attrp, char * const *argv, char * const *envp, int search)
+{
+    const struct tvm_spawn_file_actions *fa = spawn_fa(fap);
+    const struct tvm_spawnattr *at = spawn_attr(attrp);
+    if ((fap && *fap && !fa) || (attrp && *attrp && !at))
+        return EINVAL;   // made by the host's functions, outside the VM
+
+    if (!envp)
+        envp = *current->tsk_relocs.__environ;
+
+    // POSIX_SPAWN_SETEXEC: no new process, this one execs (Darwin)
+    if (at && (at->flags & POSIX_SPAWN_SETEXEC)) {
+        int e = spawn_child_setup(fa, at);
+        return e ? e : spawn_exec(path, argv, envp, search);
+    }
+
+    int rc = ENOMEM;
+    tvm_sig_enter();    // the arena's lock (see tvm_calloc)
+    char *kpath = kstrdup(path);
+    char **kargv = spawn_copy_vector(argv);
+    char **kenvp = spawn_copy_vector(envp);
+    tvm_sig_leave();
+    int p[2] = { -1, -1 };
+    if (!kpath || !kargv || !kenvp)
+        goto out;
+    if (-1 == VMCALL(pipe, p) || -1 == VMCALL(fcntl, p[0], F_SETFD, FD_CLOEXEC) || -1 == VMCALL(fcntl, p[1], F_SETFD, FD_CLOEXEC)) {
+        rc = errno;
+        goto out;
+    }
+
+    pid_t pid = VMCALL(fork);
+    if (pid == -1) {
+        rc = errno;
+        goto out;
+    }
+    if (pid == 0) {
+        VMCALL(close, p[0]);
+        // the error pipe above every descriptor an action names, or a dup2
+        // or close there would take it (and a failed exec read as success)
+        int hi = 0;
+        for (int i = 0; fa && i < fa->count; i++)
+            if (fa->acts[i].fd >= hi)
+                hi = fa->acts[i].fd + 1;
+        // (F_DUPFD and F_SETFD: TVM has no F_DUPFD_CLOEXEC yet, and an
+        // F_DUPFD minimum past the table panics)
+        if (p[1] < hi && hi < MAX_FILES) {
+            int w = VMCALL(fcntl, p[1], F_DUPFD, hi);
+            if (w != -1) {
+                (void)VMCALL(fcntl, w, F_SETFD, FD_CLOEXEC);
+                VMCALL(close, p[1]);
+                p[1] = w;
+            }
+        }
+        int e = spawn_child_setup(fa, at);
+        if (!e)
+            e = spawn_exec(kpath, kargv, kenvp, search);
+        while (-1 == VMCALL(write, p[1], &e, sizeof(e)) && errno == EINTR)
+            ;
+        VMCALL(_exit, 127);
+    }
+
+    VMCALL(close, p[1]);
+    p[1] = -1;
+    int e = 0;
+    ssize_t n;
+    while (-1 == (n = VMCALL(read, p[0], &e, sizeof(e))) && errno == EINTR)
+        ;
+    if (n == sizeof(e)) {
+        // it did not exec: reap it, as the caller never learns its pid
+        while (-1 == VMCALL(waitpid, pid, NULL, 0) && errno == EINTR)
+            ;
+        rc = e;
+    } else {
+        if (pidp)
+            *pidp = pid;
+        rc = 0;
+    }
+
+out:
+    if (p[0] != -1)
+        VMCALL(close, p[0]);
+    if (p[1] != -1)
+        VMCALL(close, p[1]);
+    tvm_sig_enter();
+    kfree(kpath);
+    kfree(kargv);
+    kfree(kenvp);
+    tvm_sig_leave();
+    return rc;
+}
+
+FUNCTION_DEFINE6(int, posix_spawn, pid_t * __restrict, pid, const char * __restrict, path,
+                 const posix_spawn_file_actions_t *, fa, const posix_spawnattr_t * __restrict, attr,
+                 char * const *, argv, char * const *, envp) {
+    INFO("posix_spawn: %s", path);
+    return tvm_spawn(pid, path, fa, attr, argv, envp, 0);
+}
+
+FUNCTION_DEFINE6(int, posix_spawnp, pid_t * __restrict, pid, const char * __restrict, file,
+                 const posix_spawn_file_actions_t *, fa, const posix_spawnattr_t * __restrict, attr,
+                 char * const *, argv, char * const *, envp) {
+    INFO("posix_spawnp: %s", file);
+    return tvm_spawn(pid, file, fa, attr, argv, envp, 1);
+}
+#endif // __APPLE__
+
 
 #if defined(__linux__)
 FUNCTION_DEFINE5(int, openpty, int *, amaster, int *, aslave, char *, name, const struct termios *, termp, const struct winsize *, winp) {
