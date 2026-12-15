@@ -67,6 +67,7 @@
 #include <sys/sysctl.h>
 #elif defined(__linux__)
 #include <pty.h>
+#include <utmp.h>
 #include <crypt.h>
 #include <sys/vfs.h>
 #include <sys/epoll.h>
@@ -443,9 +444,11 @@ VMDECL(strerror)
 VMDECL(strndup)
 VMDECL(system)
 VMDECL(tcsendbreak)
+VMDECL(tcsetattr)
 VMDECL(timer_create)
 VMDECL(timer_gettime)
 VMDECL(timer_settime)
+VMDECL(ttyname)
 VMDECL(ttyname_r)
 VMDECL(unsetenv)
 VMDECL(vasprintf)
@@ -1277,6 +1280,11 @@ struct file {
     // The program's own no-SIGPIPE choice (SO_NOSIGPIPE, F_SETNOSIGPIPE),
     // kept here because the host descriptor always has it on (rfd_adopt).
     int f_nosigpipe;
+    // The program's own O_NONBLOCK on a tty (F_SETFL, FIONBIO), which its
+    // reads go by: the host descriptor's status flags are TVM's as well,
+    // which writes to it non-blocking (tty_output_buffer_locked) and shares
+    // it among the tty's files.
+    int f_nonblock;
 };
 
 uint64_t next_gencnt = 0;
@@ -1570,6 +1578,7 @@ struct file *file_dup_locked(struct file *oldfile) {
     if (oldfile->f_pathname)
         newfile->f_pathname = kstrdup(oldfile->f_pathname);
     newfile->f_nosigpipe = oldfile->f_nosigpipe;
+    newfile->f_nonblock = oldfile->f_nonblock;
 
     // we can blatantly lock although oldfile is locked, as it was just created
     file_lock(newfile, 0);
@@ -4625,6 +4634,9 @@ static void signal_handler(int signum, siginfo_t *siginfo, void *ucontext)
 #define TTM_SLAVE  2
 #define TTM_ALL    (TTM_MASTER | TTM_SLAVE)
 
+#define TTY_CANON  1024     // longest input line in ICANON (MAX_CANON)
+#define TTY_NEOF   16       // VEOFs not yet read by the slave
+
 struct tty {
     struct list_head t_list;
     pthread_mutex_t t_lock;
@@ -4653,7 +4665,37 @@ struct tty {
     int t_sfd;
     ino_t t_sfd_ino;
 
+    // Hangup. Once the last slave file closes, the master reads what is
+    // left and then an end of file, as on the host: the slave's end is shut
+    // down for writing (t_hup), which t_sfd held open before, so a reader of
+    // the master (pty.spawn, pexpect) waited for the child's output to end
+    // forever. A slave opened again after that gets a new socket pair, whose
+    // master end replaces the host descriptor of every master file
+    // (t_masters).
+    unsigned t_slave_refcnt;
+    int t_hup;
+    struct file **t_masters;
+    unsigned t_nmasters;
+
     int t_col;
+
+    // ICANON: the line being typed, which reaches the slave when it ends
+    // (newline, VEOL, VEOL2, VEOF); t_cancol is the output column it starts
+    // at, for erasing; t_lnext, VLNEXT took the next character literally.
+    uint8_t t_can[TTY_CANON];
+    size_t t_canlen;
+    int t_cancol;
+    int t_lnext;
+
+    // VEOF on an empty line is an end of file for one read of the slave.
+    // It reaches the slave as a byte too, so the slave polls readable for
+    // it; t_eof holds the input stream offsets of those bytes, against
+    // t_inwr and t_inrd, the bytes written to and read from the slave's
+    // input.
+    uint64_t t_inwr;
+    uint64_t t_inrd;
+    uint64_t t_eof[TTY_NEOF];
+    unsigned t_neof;
 };
 
 LIST_HEAD(ttys);
@@ -4702,9 +4744,20 @@ static struct tty *ttyalloc()
     tt->t_master_refcnt = 0;
     tt->t_mfd = ends[0];
     tt->t_sfd = ends[1];
+    tt->t_slave_refcnt = 0;
+    tt->t_hup = 0;
+    tt->t_masters = NULL;
+    tt->t_nmasters = 0;
 
     tt->t_sid = -1;
     tt->t_pgid = -1;
+
+    tt->t_col = 0;
+    tt->t_canlen = 0;
+    tt->t_cancol = 0;
+    tt->t_lnext = 0;
+    tt->t_inwr = tt->t_inrd = 0;
+    tt->t_neof = 0;
 
     tt->t_mode = S_IRUSR | S_IWUSR | S_IWGRP;
     tt->t_uid = getuid();
@@ -4775,6 +4828,7 @@ static void ttydealloc(struct tty *tt)
         close(tt->t_mfd);
     if (tt->t_sfd != -1)
         close(tt->t_sfd);
+    kfree(tt->t_masters);
 
     pthread_mutex_destroy(&tt->t_lock);
 
@@ -4977,6 +5031,93 @@ static struct tty *tty_for_rfd(int rfd, int *out_ttymode) {
 
 static struct fops *ttyops();
 
+// A socket's inode, stat'ed twice when the first says 0 (see ttyalloc).
+static int tty_socket_ino(int fd, ino_t *ino)
+{
+    struct stat st;
+    if (-1 == fstat(fd, &st))
+        return -1;
+#if defined(__APPLE__)
+    if (st.st_ino == 0 && -1 == fstat(fd, &st))
+        return -1;
+#endif
+    *ino = st.st_ino;
+    return 0;
+}
+
+static int tty_master_add_locked(struct tty *tt, struct file *file)
+{
+    struct file **m = krealloc(tt->t_masters, (tt->t_nmasters + 1) * sizeof(*m));
+    if (!m) {
+        errno = ENOMEM;
+        return -1;
+    }
+    m[tt->t_nmasters++] = file;
+    tt->t_masters = m;
+    return 0;
+}
+
+static void tty_master_del_locked(struct tty *tt, struct file *file)
+{
+    for (unsigned i = 0; i < tt->t_nmasters; i++) {
+        if (tt->t_masters[i] == file) {
+            tt->t_masters[i] = tt->t_masters[--tt->t_nmasters];
+            return;
+        }
+    }
+}
+
+// A new socket pair for a pty that hung up (see t_hup): its ends take the
+// place of t_mfd, t_sfd and every master file's host descriptor, which keep
+// their numbers (the pty's name is t_mfd's) and status flags (O_NONBLOCK).
+// What the master had not read of the old one is gone.
+static int tty_rebuild_locked(struct tty *tt)
+{
+    int ends[2];
+    if (-1 == socketpair(AF_UNIX, SOCK_STREAM, 0, ends))
+        return -1;
+    ino_t mino, sino;
+    if (0 != tty_socket_ino(ends[0], &mino) || 0 != tty_socket_ino(ends[1], &sino))
+        goto fail;
+    for (unsigned i = 0; i < tt->t_nmasters; i++) {
+        int rfd = tt->t_masters[i]->f_rfd;
+        int fl = fcntl(rfd, F_GETFL);
+        if (-1 == fl || -1 == dup2(ends[0], rfd) || -1 == fcntl(rfd, F_SETFL, fl))
+            goto fail;
+    }
+    if (-1 == dup2(ends[0], tt->t_mfd) || -1 == dup2(ends[1], tt->t_sfd))
+        goto fail;
+    close(ends[0]);
+    close(ends[1]);
+    tt->t_mfd_ino = mino;
+    tt->t_sfd_ino = sino;
+    tt->t_hup = 0;
+    tt->t_canlen = 0;
+    tt->t_lnext = 0;
+    tt->t_inwr = tt->t_inrd = 0;
+    tt->t_neof = 0;
+    return 0;
+fail:
+    {
+        int err = errno;
+        close(ends[0]);
+        close(ends[1]);
+        errno = err;
+    }
+    return -1;
+}
+
+// A host descriptor for a new slave file of `tt` (locked), which counts it.
+static int tty_slave_rfd_locked(struct tty *tt)
+{
+    if (tt->t_hup && 0 != tty_rebuild_locked(tt))
+        return -1;
+    int sfd = dup(tt->t_sfd);
+    if (-1 != sfd)
+        tt->t_slave_refcnt++;
+    return sfd;
+}
+
 /**
  * Open the slave side of `tt` (locked and referenced; the reference is
  * consumed) into `out` (unlocked, reachable by nobody yet: file_open's,
@@ -5018,7 +5159,7 @@ static int tty_open_file(struct tty *tt, int flags, struct file *out)
     if (tt->t_sfd == -1)
         panic("tty %d t_sfd invalid?", tt->t_mfd);
 
-    int r_sfd = dup(tt->t_sfd);
+    int r_sfd = tty_slave_rfd_locked(tt);
     if (r_sfd == -1) {
         if (0 == (flags & O_NOCTTY))
             task_unlock(current);
@@ -5040,6 +5181,10 @@ static int tty_open_file(struct tty *tt, int flags, struct file *out)
     out->f_type = DEV_TTY;
     out->f_data = (void *)tt;
     out->f_ops = ttyops();
+    // Claude Code drains what is typed before it exits from an
+    // open("/dev/tty", O_RDONLY | O_NONBLOCK), until a read finds nothing:
+    // read as blocking, that waited for a key, and Ctrl-C did not exit
+    out->f_nonblock = (flags & O_NONBLOCK) != 0;
     tt->t_refcnt++;
 
     tty_unlock(tt, 1);
@@ -5059,9 +5204,15 @@ static int ttyop_dup(struct file *oldfile, struct file *newfile) {
         return -1;
     }
 
+    if (ttymode == TTM_MASTER && 0 != tty_master_add_locked(tt, newfile)) {
+        tty_unlock(tt, 1);
+        return -1;
+    }
     tt->t_refcnt++;
     if (ttymode == TTM_MASTER)
         tt->t_master_refcnt++;
+    else
+        tt->t_slave_refcnt++;
     newfile->f_data = (void *)tt;
     tty_unlock(tt, 1);
     return 0;
@@ -5131,6 +5282,8 @@ static int ttyop_fchown(struct file *file, uid_t owner, gid_t group)
     return ret;
 }
 
+static int tty_canon_flush_locked(struct tty *tt, int fd);
+
 static int ttyop_ioctl(struct file *file, unsigned long request, void *arg)
 {
     int ttymode;
@@ -5154,6 +5307,15 @@ static int ttyop_ioctl(struct file *file, unsigned long request, void *arg)
             memcpy(arg, &tt->t_termios, sizeof(tt->t_termios));
             ret = 0;
             break;
+
+        // libuv's way to O_NONBLOCK on Darwin (uv__nonblock_ioctl). It
+        // failed here (ENOTSUP), which libuv does not check: node took the
+        // tty for non-blocking and read it until EAGAIN, and the read
+        // waited for a key instead -- Claude Code's exit hung in it.
+        case FIONBIO:
+            file->f_nonblock = *(int *)arg != 0;
+            ret = ioctl(file->f_rfd, FIONBIO, arg);
+            break;
         
 #if defined(__linux__)
         case TCSETS:
@@ -5164,9 +5326,38 @@ static int ttyop_ioctl(struct file *file, unsigned long request, void *arg)
         case TIOCSETAW:
         case TIOCSETAF:
 #endif
+        {
+#if defined(__linux__)
+            int flush = request == TCSETSF;
+#elif defined(__APPLE__)
+            int flush = request == TIOCSETAF;
+#endif
+            int was_canon = (tt->t_lflag & ICANON) != 0;
             memcpy(&tt->t_termios, arg, sizeof(tt->t_termios));
+            if (flush) {
+                // the line being typed; what the slave has not read is
+                // left (as tcflush(TCIFLUSH) is not done either)
+                tt->t_canlen = 0;
+                tt->t_lnext = 0;
+            } else if (was_canon && !(tt->t_lflag & ICANON) && tt->t_canlen) {
+                // the line typed so far is input as it is. O_NONBLOCK is
+                // the open file's, which every master descriptor shares
+                // (a dup of t_mfd), so it is put back as it was: left set,
+                // a program's blocking read of the master got EAGAIN
+                int mfd = dup(tt->t_mfd);
+                if (-1 != mfd) {
+                    int fl = fcntl(mfd, F_GETFL);
+                    if (-1 != fl && -1 != fcntl(mfd, F_SETFL, fl | O_NONBLOCK)) {
+                        (void)tty_canon_flush_locked(tt, mfd);
+                        fcntl(mfd, F_SETFL, fl);
+                    }
+                    close(mfd);
+                }
+                tt->t_canlen = 0;
+            }
             ret = 0;
             break;
+        }
         
 
 #if defined(TIOCGETD)
@@ -5361,6 +5552,7 @@ static ssize_t ttyop_read(struct file *file, void *buf, size_t count, int offset
 
     struct termios termios;
     memcpy(&termios, &tt->t_termios, sizeof(termios));
+    int nonblock = file->f_nonblock;
 
     tty_unlock(tt, 0);
     file_unlock(file, 0);
@@ -5386,24 +5578,34 @@ static ssize_t ttyop_read(struct file *file, void *buf, size_t count, int offset
     uint8_t *out = buf;
     struct pollfd pfd = { .fd = file->f_rfd, .events = POLLIN };
 
-    int vmin = termios.c_cc[VMIN];
-    int vtime = termios.c_cc[VTIME]; // in tenths of a second
+    // ICANON: what is there is whole lines (the line discipline sends a
+    // line when it ends), and a read returns at most one of them, waiting
+    // for it, whatever VMIN and VTIME say.
+    int canon = (termios.c_lflag & ICANON) != 0;
+    int vmin = canon ? 1 : termios.c_cc[VMIN];
+    int vtime = canon ? 0 : termios.c_cc[VTIME]; // in tenths of a second
 
     int timer_started = 0;
     struct timespec start_time;
     long remaining_ms = vtime * 100; // VTIME in 0.1s units → ms
 
-    while (1) {
-        // Check if we have enough bytes for VMIN
-        if (vmin > 0 && total_read >= (size_t)vmin)
-            break;
-
-        // If VMIN == 0 and some bytes already read, return immediately
-        if (vmin == 0 && total_read > 0)
-            break;
+    while (total_read < count) {
+        // Once VMIN bytes are in (VMIN 0: any), the read takes what else is
+        // there, up to count, without waiting, as a kernel's does. Returning
+        // at VMIN split what came in one write: a key's escape sequence
+        // (ESC [ B) reached the program a byte per read, and Claude Code's
+        // input parser took the ESC for the Escape key and dropped the rest
+        // (its arrow keys did nothing).
+        int satisfied = !canon && (vmin > 0 ? total_read >= (size_t)vmin : total_read > 0);
 
         int poll_timeout;
-        if (vmin == 0 && vtime == 0) {
+        if (satisfied) {
+            poll_timeout = 0;  // what is there now, then return
+        } else if (nonblock) {
+            poll_timeout = 0;  // what is there now, else EAGAIN (below)
+        } else if (canon && total_read > 0) {
+            poll_timeout = 0;  // the rest of the line, which is there
+        } else if (vmin == 0 && vtime == 0) {
             poll_timeout = 0;  // poll returns immediately
         } else if (vmin == 0 && vtime > 0) {
             poll_timeout = remaining_ms; // timer starts immediately
@@ -5416,7 +5618,14 @@ static ssize_t ttyop_read(struct file *file, void *buf, size_t count, int offset
 
         int ret = poll(&pfd, 1, poll_timeout);
         if (ret == 0) {
-            // Timeout
+            // Timeout; non-blocking with nothing read: nothing to read
+            if (nonblock && total_read == 0) {
+                tty_lock(tt, 0);
+                tty_unlock(tt, 1);
+                file_lock(file, 0);
+                errno = EAGAIN;
+                return -1;
+            }
             break;
         } else if (ret < 0) {
             tty_lock(tt, 0);
@@ -5425,21 +5634,44 @@ static ssize_t ttyop_read(struct file *file, void *buf, size_t count, int offset
             return -1;
         }
 
-        // Data is available: read one byte at a time
+        // Data is available: read one byte at a time, under the tty lock
+        // to tell an end of file (tty_eof_locked) from data. Not waiting:
+        // another reader may have taken what poll saw.
         unsigned char c;
-        ssize_t n = read(file->f_rfd, &c, 1);
+        tty_lock(tt, 0);
+        while (tt->t_neof && tt->t_eof[0] < tt->t_inrd) {
+            // read past, by a way not counted: not an end of file anymore
+            memmove(tt->t_eof, tt->t_eof + 1, --tt->t_neof * sizeof(tt->t_eof[0]));
+        }
+        int at_eof = tt->t_neof && tt->t_eof[0] == tt->t_inrd;
+        if (at_eof && total_read > 0) {
+            // the end of file is the next read's
+            tty_unlock(tt, 0);
+            break;
+        }
+        ssize_t n = recv(file->f_rfd, &c, 1, MSG_DONTWAIT);
+        if (n > 0) {
+            tt->t_inrd++;
+            if (at_eof)
+                memmove(tt->t_eof, tt->t_eof + 1, --tt->t_neof * sizeof(tt->t_eof[0]));
+        }
+        tty_unlock(tt, 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
         if (n < 0) {
             tty_lock(tt, 0);
             tty_unlock(tt, 1);
             file_lock(file, 0);
             return -1;
         }
-        if (n == 0)
+        if (n == 0 || at_eof)
             break; // EOF
 
         // Store the byte
-        if (total_read < count)
-            out[total_read++] = c;
+        out[total_read++] = c;
+
+        if (canon && (c == '\n' || CCEQ(termios.c_cc[VEOL], c) || CCEQ(termios.c_cc[VEOL2], c)))
+            break;
 
         // Start timer after first byte if VMIN>0 and VTIME>0
         if (vmin > 0 && vtime > 0 && !timer_started) {
@@ -5557,6 +5789,10 @@ struct tty_obuf {
 // goes out blocking with the lock dropped, as tty_putc_locked did.
 static int tty_obuf_flush(struct tty_obuf *o)
 {
+    if (o->fd == -1) {  // echo with nowhere to go (tty_echo_open_locked)
+        o->n = 0;
+        return 0;
+    }
     size_t off = 0;
     while (off < o->n) {
         ssize_t w = write(o->fd, o->b + off, o->n - off);
@@ -5674,7 +5910,38 @@ static ssize_t tty_output_buffer_locked(struct tty *tt, struct file *file, const
     return ret;
 }
 
-static void tty_echo_locked(struct tty *tt, int c)
+// Echo goes back to the master through the slave's end of the socket, as
+// the slave's own output does (OPOST). It goes nowhere (fd -1) when there
+// is nothing to echo, or no slave to echo for: a write to the shut down end
+// would raise the host's SIGPIPE. The input is taken either way.
+static void tty_echo_open_locked(struct tty *tt, struct tty_obuf *o)
+{
+    o->tt = tt;
+    o->fd = -1;
+    o->n = 0;
+    if (tt->t_hup || ISSET(tt->t_lflag, EXTPROC) ||
+        (!ISSET(tt->t_lflag, ECHO | ECHONL) &&
+         !(ISSET(tt->t_lflag, ICANON) && ISSET(tt->t_iflag, IMAXBEL))))   // the bell (a full line)
+        return;
+    int slave = dup(tt->t_sfd);
+    if (-1 == slave)
+        return;
+    if (-1 == fcntl(slave, F_SETFL, O_NONBLOCK)) {
+        close(slave);
+        return;
+    }
+    o->fd = slave;
+}
+
+static void tty_echo_close_locked(struct tty_obuf *o)
+{
+    (void)tty_obuf_flush(o);
+    if (o->fd != -1)
+        close(o->fd);
+}
+
+// c as the user sees it typed: a control character as ^X with ECHOCTL.
+static void tty_echo_char_locked(struct tty *tt, struct tty_obuf *o, int c)
 {
 	if ((!ISSET(tt->t_lflag, ECHO) &&
 	    (c != '\n' || !ISSET(tt->t_lflag, ECHONL))) ||
@@ -5682,20 +5949,10 @@ static void tty_echo_locked(struct tty *tt, int c)
 		return;
 	}
 
-    int slave = dup(tt->t_sfd);
-    if (-1 == slave)
-        return;
-    
-    if (-1 == fcntl(slave, F_SETFL, O_NONBLOCK)) {
-        close(slave);
-        return;
-    }
-
-    struct tty_obuf o = { .tt = tt, .fd = slave };
 	if (ISSET(tt->t_lflag, ECHOCTL) &&
 	    ((ISSET(c, TTY_CHARMASK) <= 037 && c != '\t' && c != '\n') ||
 	    ISSET(c, TTY_CHARMASK) == 0177)) {
-		(void)tty_output_locked(tt, &o, '^');
+		(void)tty_output_locked(tt, o, '^');
 		CLR(c, ~TTY_CHARMASK);
 		if (c == 0177) {
 			c = '?';
@@ -5704,9 +5961,189 @@ static void tty_echo_locked(struct tty *tt, int c)
 		}
 	}
 
-	tty_output_locked(tt, &o, c);
-    (void)tty_obuf_flush(&o);
-    close(slave);
+	(void)tty_output_locked(tt, o, c);
+}
+
+static void tty_echo_locked(struct tty *tt, int c)
+{
+    struct tty_obuf o;
+    tty_echo_open_locked(tt, &o);
+    tty_echo_char_locked(tt, &o, c);
+    tty_echo_close_locked(&o);
+}
+
+// Input for the slave to read. fd is the master's end of the socket.
+static int tty_deliver_locked(struct tty *tt, int fd, const uint8_t *buf, size_t n)
+{
+    struct tty_obuf o = { .tt = tt, .fd = fd };
+    for (size_t i = 0; i < n; i++)
+        if (tty_putc_locked(&o, buf[i]))
+            return -1;
+    if (tty_obuf_flush(&o))
+        return -1;
+    tt->t_inwr += n;
+    return 0;
+}
+
+// The line typed so far goes to the slave.
+static int tty_canon_flush_locked(struct tty *tt, int fd)
+{
+    size_t n = tt->t_canlen;
+    tt->t_canlen = 0;
+    return n ? tty_deliver_locked(tt, fd, tt->t_can, n) : 0;
+}
+
+// VEOF on an empty line: the slave's next read returns 0. The byte is
+// listed before it is written, as the write may let a reader in.
+static int tty_eof_locked(struct tty *tt, int fd)
+{
+    if (tt->t_neof == TTY_NEOF)
+        return 0;
+    tt->t_eof[tt->t_neof++] = tt->t_inwr;
+    static const uint8_t z = 0;
+    if (0 != tty_deliver_locked(tt, fd, &z, 1)) {
+        tt->t_neof--;
+        return -1;
+    }
+    return 0;
+}
+
+// The output column after echoing c at column col.
+static int tty_echo_col(struct tty *tt, uint8_t c, int col)
+{
+    if (ISSET(tt->t_iflag, IUTF8) && (c & 0xc0) == 0x80)
+        return col;     // a UTF-8 continuation byte
+    if (c == '\t')
+        return (col + 8) & ~7;
+    if (c <= 037 || c == 0177)
+        return ISSET(tt->t_lflag, ECHOCTL) ? col + 2 : col;
+    return col + 1;
+}
+
+// Take the last character of the line back (a UTF-8 one as a whole with
+// IUTF8), and off the screen with ECHOE.
+static void tty_rub_locked(struct tty *tt, struct tty_obuf *o)
+{
+    if (!tt->t_canlen)
+        return;
+
+    size_t n = tt->t_canlen;
+    do
+        n--;
+    while (n > 0 && ISSET(tt->t_iflag, IUTF8) && (tt->t_can[n] & 0xc0) == 0x80);
+    uint8_t c = tt->t_can[n];
+    tt->t_canlen = n;
+
+    if (!ISSET(tt->t_lflag, ECHO) || ISSET(tt->t_lflag, EXTPROC))
+        return;
+    if (!ISSET(tt->t_lflag, ECHOE)) {
+        tty_echo_char_locked(tt, o, tt->t_cc[VERASE]);
+        return;
+    }
+
+    int col = tt->t_cancol;
+    for (size_t i = 0; i < n; i++)
+        col = tty_echo_col(tt, tt->t_can[i], col);
+
+    if (c == '\t') {
+        // back to where the rest of the line ends
+        for (int i = tt->t_col - col; i > 0; i--)
+            (void)tty_output_locked(tt, o, '\b');
+        return;
+    }
+    for (int i = tty_echo_col(tt, c, col) - col; i > 0; i--) {
+        (void)tty_output_locked(tt, o, '\b');
+        (void)tty_output_locked(tt, o, ' ');
+        (void)tty_output_locked(tt, o, '\b');
+    }
+}
+
+static int tty_is_blank(uint8_t c)
+{
+    return c == ' ' || c == '\t';
+}
+
+// A character in ICANON: line editing, or one more of the line.
+static int tty_canon_locked(struct tty *tt, int fd, int c)
+{
+    struct tty_obuf o;
+    tty_echo_open_locked(tt, &o);
+
+    int ret = 0;
+    int literal = tt->t_lnext;
+    tt->t_lnext = 0;
+
+    if (!literal) {
+        if (CCEQ(tt->t_cc[VERASE], c)
+#ifdef VERASE2
+            || CCEQ(tt->t_cc[VERASE2], c)
+#endif
+            ) {
+            tty_rub_locked(tt, &o);
+            goto out;
+        }
+        if (CCEQ(tt->t_cc[VKILL], c)) {
+            if (ISSET(tt->t_lflag, ECHOKE) && ISSET(tt->t_lflag, ECHOE)) {
+                while (tt->t_canlen)
+                    tty_rub_locked(tt, &o);
+            } else {
+                tty_echo_char_locked(tt, &o, c);
+                if (ISSET(tt->t_lflag, ECHOK) || ISSET(tt->t_lflag, ECHOKE))
+                    tty_echo_char_locked(tt, &o, '\n');
+                tt->t_canlen = 0;
+            }
+            goto out;
+        }
+        if (CCEQ(tt->t_cc[VEOF], c)) {
+            tty_echo_close_locked(&o);
+            return tt->t_canlen ? tty_canon_flush_locked(tt, fd) : tty_eof_locked(tt, fd);
+        }
+        if (ISSET(tt->t_lflag, IEXTEN)) {
+            if (CCEQ(tt->t_cc[VWERASE], c)) {
+                while (tt->t_canlen && tty_is_blank(tt->t_can[tt->t_canlen - 1]))
+                    tty_rub_locked(tt, &o);
+                while (tt->t_canlen && !tty_is_blank(tt->t_can[tt->t_canlen - 1]))
+                    tty_rub_locked(tt, &o);
+                goto out;
+            }
+            if (CCEQ(tt->t_cc[VREPRINT], c)) {
+                tty_echo_char_locked(tt, &o, c);
+                tty_echo_char_locked(tt, &o, '\n');
+                tt->t_cancol = tt->t_col;
+                for (size_t i = 0; i < tt->t_canlen; i++)
+                    tty_echo_char_locked(tt, &o, tt->t_can[i]);
+                goto out;
+            }
+            if (CCEQ(tt->t_cc[VLNEXT], c)) {
+                if (ISSET(tt->t_lflag, ECHO) && ISSET(tt->t_lflag, ECHOCTL)) {
+                    (void)tty_output_locked(tt, &o, '^');
+                    (void)tty_output_locked(tt, &o, '\b');
+                }
+                tt->t_lnext = 1;
+                goto out;
+            }
+        }
+    }
+
+    int eol = !literal && (c == '\n' || CCEQ(tt->t_cc[VEOL], c) || CCEQ(tt->t_cc[VEOL2], c));
+    // the last place is kept for the end of the line
+    if (tt->t_canlen >= TTY_CANON - (eol ? 0 : 1)) {
+        if (ISSET(tt->t_iflag, IMAXBEL))
+            (void)tty_output_locked(tt, &o, '\a');
+        goto out;
+    }
+    if (!tt->t_canlen)
+        tt->t_cancol = tt->t_col;
+    tt->t_can[tt->t_canlen++] = (uint8_t)c;
+    tty_echo_char_locked(tt, &o, c);
+    if (eol) {
+        tty_echo_close_locked(&o);
+        return tty_canon_flush_locked(tt, fd);
+    }
+
+out:
+    tty_echo_close_locked(&o);
+    return ret;
 }
 
 static int tty_input_locked(struct tty *tt, int fd, int c)
@@ -5714,10 +6151,13 @@ static int tty_input_locked(struct tty *tt, int fd, int c)
     if (ISSET(tt->t_iflag, ISTRIP))
 		CLR(c, 0x80);
     
-    if (!ISSET(tt->t_lflag, EXTPROC)) {
+    // the character after VLNEXT is taken as it is
+    if (!ISSET(tt->t_lflag, EXTPROC) && !tt->t_lnext) {
         // Signals
         if (ISSET(tt->t_lflag, ISIG)) {
             if (CCEQ(tt->t_cc[VINTR], c) || CCEQ(tt->t_cc[VQUIT], c) || CCEQ(tt->t_cc[VSUSP], c)) {
+                if (!ISSET(tt->t_lflag, NOFLSH))
+                    tt->t_canlen = 0;
                 tty_echo_locked(tt, c);
                 int pgid = tt->t_pgid;
                 int sig = CCEQ(tt->t_cc[VINTR], c) ? SIGINT : (CCEQ(tt->t_cc[VQUIT], c) ? SIGQUIT : SIGTSTP);
@@ -5739,11 +6179,13 @@ static int tty_input_locked(struct tty *tt, int fd, int c)
         
     }
 
+    if (ISSET(tt->t_lflag, ICANON) && !ISSET(tt->t_lflag, EXTPROC))
+        return tty_canon_locked(tt, fd, c);
+
     // keystrokes, one at a time: an ISIG character above acts between them
-    struct tty_obuf o = { .tt = tt, .fd = fd };
-    if (tty_putc_locked(&o, c))
-        return -1;
-    return tty_obuf_flush(&o);
+    tty_echo_locked(tt, c);
+    uint8_t b = (uint8_t)c;
+    return tty_deliver_locked(tt, fd, &b, 1);
 }
 
 static ssize_t tty_input_buffer_locked(struct tty *tt, struct file *file, const uint8_t *buf, size_t count)
@@ -5824,6 +6266,13 @@ static void ttyop_close(struct file *file) {
 
     // we took ref in tty_for_file_locked()
     tt->t_refcnt--;
+    if (ttymode == TTM_MASTER)
+        tty_master_del_locked(tt, file);
+    else if (--tt->t_slave_refcnt == 0 && tt->t_master_refcnt && !tt->t_hup) {
+        // the last slave: the master reads an end of file (see t_hup)
+        if (0 == shutdown(tt->t_sfd, SHUT_WR))
+            tt->t_hup = 1;
+    }
     int master_closed = (ttymode == TTM_MASTER && --tt->t_master_refcnt == 0);
     int last_file = (tt->t_refcnt == 1); // only the temp ref from tty_for_file_locked remains
 
@@ -5997,6 +6446,11 @@ static int ptm_open_file(struct file *file)
         ttydealloc(tt);
         return -1;
     }
+    if (0 != tty_master_add_locked(tt, file)) {
+        close(mfd);
+        ttydealloc(tt);
+        return -1;
+    }
 
     tt->t_refcnt++;
     tt->t_master_refcnt++;
@@ -6033,13 +6487,14 @@ static struct file *ptm_open()
 }
 
 static struct file *pts_open_locked(struct tty *tt) {
-    int sfd = dup(tt->t_sfd);
+    int sfd = tty_slave_rfd_locked(tt);
     if (-1 == sfd)
         return NULL;
 
     struct file *file = filealloc_from_rfd(sfd);
     if (!file) {
         VERIFY(0 == close(sfd));
+        tt->t_slave_refcnt--;
         return NULL;
     }
 
@@ -15557,6 +16012,30 @@ FUNCTION_DEFINE_VA2(int, fcntl, int, fd, int, cmd/*, ...  arg */ ) {
         return fd;
     }
 
+    // A tty's O_NONBLOCK is the program's own (see f_nonblock): kept as it
+    // sets it, and reported so, whatever TVM has set on the host descriptor
+    if (cmd == F_SETFL || cmd == F_GETFL) {
+        tvm_sig_enter();
+        struct file *file = file_for_task(current, fd);
+        if (!file) {
+            tvm_sig_leave();
+            errno = EBADF;
+            return -1;
+        }
+        int ret = fcntl(file->f_rfd, cmd, arg);
+        if (ret != -1 && file->f_ops == ttyops()) {
+            if (cmd == F_SETFL)
+                file->f_nonblock = ((int)(long)arg & O_NONBLOCK) != 0;
+            else
+                ret = (ret & ~O_NONBLOCK) | (file->f_nonblock ? O_NONBLOCK : 0);
+        }
+        int last_errno = errno;
+        file_unlock(file, 1);
+        tvm_sig_leave();
+        errno = last_errno;
+        return ret;
+    }
+
     return CURRENT_RFD(fd, fcntl(__rfd, cmd, arg));
 }
 
@@ -19447,10 +19926,6 @@ FUNCTION_DEFINE5(int, openpty, int *, amaster, int *, aslave, char *, name, cons
 #elif defined(__APPLE__)
 FUNCTION_DEFINE5(int, openpty, int *, amaster, int *, aslave, char *, name, struct termios *, termp, struct winsize *, winp) {
 #endif
-    // TODO
-    if (name || termp || winp)
-        panic("openpty todo");
-
     tvm_sig_enter();
 
     struct file *master = ptm_open();
@@ -19494,7 +19969,7 @@ FUNCTION_DEFINE5(int, openpty, int *, amaster, int *, aslave, char *, name, stru
     //   tty -> task -> slave
 
     int fslave = task_assign_file_locked(current, slave, 0);
-    if (-1 == fmaster) {
+    if (-1 == fslave) {
         task_unlock(current);
         tty_unlock(tt, 1);
         file_unlock(slave, 1);
@@ -19507,11 +19982,79 @@ FUNCTION_DEFINE5(int, openpty, int *, amaster, int *, aslave, char *, name, stru
     tty_unlock(tt, 1);
     file_unlock(slave, 1);
 
+    // the optional arguments, as the BSD/glibc openpty applies them: the
+    // slave's name (no size is given: these are short), its termios and its
+    // window size
+    int err = 0;
+    if (termp && 0 != VMCALL(tcsetattr, fslave, TCSAFLUSH, termp))
+        err = errno;
+    if (!err && winp && 0 != VMCALL(ioctl, fslave, TIOCSWINSZ, winp))
+        err = errno;
+    if (!err && name) {
+        const char *n = VMCALL(ttyname, fslave);
+        if (n)
+            strcpy(name, n);
+        else
+            err = errno;
+    }
+    if (err) {
+        VMCALL(close, fslave);
+        VMCALL(close, fmaster);
+        tvm_sig_leave();
+        errno = err;
+        return -1;
+    }
+
     tvm_sig_leave();
 
     *amaster = fmaster;
     *aslave = fslave;
     return 0;
+}
+
+// login_tty(3): fd becomes the controlling terminal of a new session, and
+// stdin, stdout and stderr. libutil's makes the same calls inside the host's
+// libraries, which TVM does not see: the session and the descriptors were
+// the host process's.
+FUNCTION_DEFINE1(int, login_tty, int, fd) {
+    (void)VMCALL(setsid);
+    if (-1 == VMCALL(ioctl, fd, TIOCSCTTY, 0))
+        return -1;
+    for (int i = 0; i < 3; i++)
+        if (i != fd && -1 == VMCALL(dup2, fd, i))
+            return -1;
+    if (fd > 2)
+        VMCALL(close, fd);
+    return 0;
+}
+
+// forkpty(3): openpty(), then fork(), the child on the slave (login_tty).
+// libutil's opened a pty of the host's and forked the host process.
+#if defined(__linux__)
+FUNCTION_DEFINE4(pid_t, forkpty, int *, amaster, char *, name, const struct termios *, termp, const struct winsize *, winp) {
+#else
+FUNCTION_DEFINE4(pid_t, forkpty, int *, amaster, char *, name, struct termios *, termp, struct winsize *, winp) {
+#endif
+    int m, sl;
+    if (-1 == VMCALL(openpty, &m, &sl, name, termp, winp))
+        return -1;
+    pid_t pid = VMCALL(fork);
+    if (pid == -1) {
+        int err = errno;
+        VMCALL(close, m);
+        VMCALL(close, sl);
+        errno = err;
+        return -1;
+    }
+    if (pid == 0) {
+        VMCALL(close, m);
+        if (-1 == VMCALL(login_tty, sl))
+            VMCALL(_exit, 1);
+        return 0;
+    }
+    VMCALL(close, sl);
+    *amaster = m;
+    return pid;
 }
 
 FUNCTION_DEFINE1(int, isatty, int, fd) {
@@ -19635,7 +20178,25 @@ FUNCTION_DEFINE2(int, tcgetattr, int, fd, struct termios *, termios_p) {
 FUNCTION_DEFINE3(int, tcsetattr, int, fd, int, optional_actions, const struct termios *, termios_p) {
     if (!islocaltty(fd))
         return CURRENT_RFD(fd, tcsetattr(__rfd, optional_actions, termios_p));
-    
+
+#ifdef TCSASOFT
+    struct termios t;
+    // BSD's TCSASOFT (CIGNORE): the hardware settings are left as they are.
+    // CPython's getpass passes it, and EINVAL had it echo the password
+    // ("Can not control echo on the terminal").
+    if (optional_actions & TCSASOFT) {
+        struct termios cur;
+        if (0 != VMCALL(tcgetattr, fd, &cur))
+            return -1;
+        t = *termios_p;
+        t.c_cflag = cur.c_cflag;
+        t.c_ispeed = cur.c_ispeed;
+        t.c_ospeed = cur.c_ospeed;
+        termios_p = &t;
+        optional_actions &= ~TCSASOFT;
+    }
+#endif
+
     int request;
     switch (optional_actions) {
         default:

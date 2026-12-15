@@ -778,6 +778,44 @@ def test_concurrent_interactive(forkless: Forkless):
             s2.expect(r"\$ ")
         s1.expect(r"\$ ")
 
+def test_tty_canonical_input(sshi: spawn):
+    """The pty's line discipline in cooked mode (ICANON|ECHO, what a program
+    that does not set the terminal up reads with): typing is echoed, the
+    line is edited with VERASE, VWERASE and VKILL before the program gets
+    it, and VEOF on an empty line is an end of file."""
+    def read_line(keys: str) -> str:
+        # READY is printed once bash has put the terminal back in cooked
+        # mode for the command; keys typed earlier would go in raw
+        sshi.sendline('echo READY; read -r v; echo "got=[$v]"')
+        sshi.expect("READY\r\n")
+        sshi.send(keys)
+        sshi.expect(r"got=\[(.*?)\]\r\n")
+        line = sshi.match.group(1).decode()
+        sshi.expect(r"\$ ")
+        return line
+
+    sshi.sendline('echo READY; read -r v; echo "got=[$v]"')
+    sshi.expect("READY\r\n")
+    sshi.send("abc")
+    sshi.expect("abc")                  # echoed as typed
+    sshi.send("\x7f")
+    sshi.expect("\b \b")                # rubbed out
+    sshi.send("d\r")
+    sshi.expect("d\r\n")                # the newline is echoed (ICRNL, ONLCR)
+    sshi.expect(r"got=\[abd\]")
+    sshi.expect(r"\$ ")
+
+    assert read_line("one two\x17three\r") == "one three"   # ^W
+    assert read_line("junk\x15ok\r") == "ok"                # ^U
+
+    sshi.sendline("echo READY; cat; echo cat_rc=$?")
+    sshi.expect("READY\r\n")
+    sshi.send("line\r")
+    sshi.expect("line\r\nline\r\n")     # the echo, then cat's copy
+    sshi.send("\x04")                   # ^D
+    sshi.expect("cat_rc=0")
+    sshi.expect(r"\$ ")
+
 # ── SCP extended ──────────────────────────────────────────────
 
 def test_scp_large_file(forkless: Forkless, device):
