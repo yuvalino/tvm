@@ -2215,8 +2215,10 @@ def test_ls_root_shows_tvm(sshi: spawn):
 def test_vfs_readonly(sshi: spawn):
     """A cpio mount is read-only: creating in it is "Read-only file system"
     (the host used to answer for a path it has not got, ENOENT), and the
-    mount point itself is busy."""
-    out, rc = _sh(sshi, "mkdir /tvm/x 2>&1; touch /tvm/etc/x 2>&1; rm /tvm/etc/profile 2>&1; rmdir /tvm 2>&1; true")
+    mount point itself is busy. (rm's stdin is not the terminal: access(W_OK)
+    says EROFS, as a read-only file system does, and toybox's rm would ask
+    "rm ro ...?" on a tty before trying.)"""
+    out, rc = _sh(sshi, "mkdir /tvm/x 2>&1; touch /tvm/etc/x 2>&1; rm /tvm/etc/profile </dev/null 2>&1; rmdir /tvm 2>&1; true")
     assert out.count("Read-only file system") == 3, out
     assert "busy" in out.lower(), out
 
@@ -2259,7 +2261,8 @@ def test_bind_mounts(sshi: spawn):
                         "printf '#!/bin/sh\\necho SH_OK\\n' > $d/s && printf '#!/usr/bin/env bash\\necho ENV_OK\\n' > $d/e && "
                         "chmod +x $d/b $d/s $d/e && $d/b && $d/s && $d/e; rm -rf $d")
     assert rc == 0 and "ARR=y" in out and "SH_OK" in out and "ENV_OK" in out, out
-    out, rc = _sh(sshi, "mv /bin/sh $TMPDIR/sh_moved 2>&1; rm /bin/sh 2>&1; [ -f /bin/sh ] && echo still_there")
+    # rm's stdin not the tty: it would ask "rm ro /bin/sh?" (see test_vfs_readonly)
+    out, rc = _sh(sshi, "mv /bin/sh $TMPDIR/sh_moved 2>&1; rm /bin/sh </dev/null 2>&1; [ -f /bin/sh ] && echo still_there")
     assert out.lower().count("busy") == 2 and "still_there" in out, out
 
 def test_bind_dir_listing(sshi: spawn):
@@ -2788,3 +2791,15 @@ def test_startd_dropbear(startd: Startd, ssh_user):
         with socket.socket() as l:  # the port is free
             l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             l.bind(("", port))
+
+def test_symlink_into_tvm(sshi: spawn):
+    """A link of the host's file system into TVM's tree is followed by
+    exec, open and directory lookups (the host knows no /tvm)."""
+    out, rc = _sh(sshi, "rm -rf $TMPDIR/lnk && mkdir $TMPDIR/lnk && cd $TMPDIR/lnk && "
+                        "ln -s /tvm/bin/bash sh2 && ln -s /tvm/etc/profile prof && ln -s /tvm/bin bindir && "
+                        "./sh2 -c 'echo exec ok' && head -c 1 prof && echo && ls bindir/bash; "
+                        "r=$?; cd - >/dev/null; rm -rf $TMPDIR/lnk; [ $r = 0 ]")
+    assert rc == 0, out
+    lines = _lines(out)
+    assert "exec ok" in lines and "#" in lines and "bindir/bash" in lines, out
+
