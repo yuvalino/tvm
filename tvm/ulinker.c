@@ -1961,11 +1961,12 @@ pthread_mutex_t __jit_debug_descriptor_mtx = PTHREAD_MUTEX_INITIALIZER;
 /*
  * Whether loaded images are registered with gdb's JIT interface. Building an
  * entry reads the whole image file and rewrites its DWARF to the load
- * address: cheap for Mach-O (debug info stays in the .dSYM), but a Linux
- * guest carries its DWARF inline (git: 58 MB), and every exec and every fork
- * (ulinker_duplicate reloads the images) paid for it -- seconds per git
- * command, which timed out git's commit loops in CI. TVM turns it off on
- * Linux unless a debugger is attached (ULINKER_GDB_JIT).
+ * address, and every exec and every fork (ulinker_duplicate reloads the
+ * images) pays for it: a Linux guest carries its DWARF inline (git: 58 MB),
+ * seconds per git command, which timed out git's commit loops in CI; a
+ * Mach-O image keeps its DWARF in the .dSYM, but the copy is still the whole
+ * file (node: 122 MB per node task). TVM turns it off unless a debugger is
+ * attached (ULINKER_GDB_JIT).
  */
 static int gdb_jit = 1;
 
