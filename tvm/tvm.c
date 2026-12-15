@@ -1673,6 +1673,15 @@ struct task_relocations {
 
 typedef void (*exit_t)(void);
 
+// One past the highest pthread key the host hands out: Darwin's run from
+// 258 to 767 (PTHREAD_KEYS_MAX, 512, is how many, not how high); glibc's
+// from 0 to PTHREAD_KEYS_MAX - 1.
+#if defined(__APPLE__)
+#define TVM_KEYS_END 768
+#else
+#define TVM_KEYS_END PTHREAD_KEYS_MAX
+#endif
+
 struct task {
     struct list_head tsk_list;
     struct task *tsk_parent;
@@ -1698,8 +1707,20 @@ struct task {
     struct rmem_arena *tsk_ar;
     struct ulinker *tsk_linker;
     char tsk_cwd[PATH_MAX];
-    exit_t tsk_exits[32];
-    void *tsk_exit_args[32];  // argument for each tsk_exits entry (__cxa_atexit), NULL for atexit
+    // exit handlers (atexit, and __cxa_atexit with its argument), in the
+    // order registered, in TVM's heap. Not a fixed table: a C++ program
+    // registers one per static object with a destructor -- node 446, of
+    // which all past the 32 of the table this was failed, OpenSSL's
+    // atexit(OPENSSL_cleanup) among them, and OpenSSL, taking its
+    // initialization for failed, then fetched no algorithm at all
+    struct task_exit { exit_t te_fn; void *te_arg; } *tsk_exits;
+    size_t tsk_nexits, tsk_exits_cap;
+    // what the program mapped (see mmap), in TVM's heap
+    struct task_map { uintptr_t start, end; } *tsk_maps;
+    size_t tsk_nmaps;
+    // pthread keys the task holds (see pthread_key_create), and their destructors
+    unsigned char tsk_keys[TVM_KEYS_END];
+    void (*tsk_key_dtors[TVM_KEYS_END])(void *);
     uint32_t tsk_pending_sigs;  // bitmask of deferred signals (atomic via __atomic builtins)
     siginfo_t tsk_pending_siginfo[MAX_SIGNALS];
     ucontext_t tsk_pending_ucontext[MAX_SIGNALS];
@@ -1766,6 +1787,9 @@ static pthread_key_t tls_key;
 static int tls_initialized = 0;
 
 static void taskdealloc(struct task *t);
+static void task_keys_ref(struct task *t);
+static void task_keys_release(struct task *t);
+static void task_maps_unmap(struct task *t);
 void threaddealloc(struct thread *thr);
 
 static void tvm_thread_destructor(void *arg) {
@@ -2011,6 +2035,11 @@ static void taskdealloc(struct task *t)
 {
     if (t->tsk_threads_cnt != 0)
         panic("taskdealloc tsk_threads_cnt %u", t->tsk_threads_cnt);
+
+    task_keys_release(t);
+    task_maps_unmap(t);
+    kfree(t->tsk_exits);
+    t->tsk_exits = NULL;
 
     if (t->tsk_linker) {
         ulinker_destroy(t->tsk_linker);
@@ -2450,8 +2479,16 @@ static struct task *taskalloc()
     t->tsk_pgid = current->tsk_pgid;
     t->tsk_state = current->tsk_state & TS_CTTY;
     memcpy(t->tsk_comm, current->tsk_comm, sizeof(t->tsk_comm));
-    memcpy(&t->tsk_exits, &current->tsk_exits, sizeof(t->tsk_exits));
-    memcpy(&t->tsk_exit_args, &current->tsk_exit_args, sizeof(t->tsk_exit_args));
+    if (current->tsk_nexits) {
+        t->tsk_exits = kalloc(current->tsk_nexits * sizeof(*t->tsk_exits));
+        if (!t->tsk_exits)
+            goto out;
+        memcpy(t->tsk_exits, current->tsk_exits, current->tsk_nexits * sizeof(*t->tsk_exits));
+        t->tsk_nexits = t->tsk_exits_cap = current->tsk_nexits;
+    }
+    memcpy(t->tsk_keys, current->tsk_keys, sizeof(t->tsk_keys));
+    memcpy(t->tsk_key_dtors, current->tsk_key_dtors, sizeof(t->tsk_key_dtors));
+    task_keys_ref(t);
 
     // dup all files (file streams fixed up by memory duplication)
     for (int i = 0; i < MAX_FILES; i++) {
@@ -12349,12 +12386,16 @@ static ssize_t ulinker_read(void *arg, int fd, void *buf, size_t count) { VERIFY
 static int     ulinker_fstat(void *arg, int fd, struct stat *statbuf)   { VERIFY(arg == current); return VMCALL(fstat, fd, statbuf); }
 static int     ulinker_fcntl(void *arg, int fd, int cmd, void *cmdarg)  { VERIFY(arg == current); return VMCALL(fcntl, fd, cmd, cmdarg); }
 
+static void *task_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset, int track);
+
 static void *ulinker_mmap(void *arg, void *hint, size_t length, int prot, int flags, int fd, off_t offset) {
     VERIFY(arg == current);
     // an image's address range (its writable segments are copied by fork)
     if (!hint && fd == -1 && !(flags & MAP_FIXED))
         return tvm_mmap_guarded(length, prot, flags);
-    return VMCALL(mmap, hint, length, prot, flags, fd, offset);
+    // the linker's own: not the program's to have unmapped with it (an
+    // image's mappings go with the linker)
+    return task_mmap(hint, length, prot, flags, fd, offset, 0);
 }
 static int   ulinker_munmap(void *arg, void *addr, size_t size)                                            {
                                                                     #ifdef TRACE_MMAP
@@ -16862,9 +16903,11 @@ static void tvm_proc_entry_cont(struct fork_arg *arg)
     // exit() in the parent, and the child's exit() called the parent's
     // handler addresses -- unmapped by then -- and took the whole VM down
     // with a hardware fault in TVM's exit path.
-    if (0 != cow_fixup_ctx_add(&arg->fixup, (void *)arg->tsk->tsk_exits, (void *)arg->parent->tsk_exits, sizeof(arg->tsk->tsk_exits), 1))
+    if (arg->tsk->tsk_nexits &&
+        0 != cow_fixup_ctx_add(&arg->fixup, (void *)arg->tsk->tsk_exits, (void *)arg->parent->tsk_exits, arg->tsk->tsk_nexits * sizeof(*arg->tsk->tsk_exits), 1))
         goto fail;
-    if (0 != cow_fixup_ctx_add(&arg->fixup, (void *)arg->tsk->tsk_exit_args, (void *)arg->parent->tsk_exit_args, sizeof(arg->tsk->tsk_exit_args), 1))
+    // and the pthread key destructors (taskalloc_fork)
+    if (0 != cow_fixup_ctx_add(&arg->fixup, (void *)arg->tsk->tsk_key_dtors, (void *)arg->parent->tsk_key_dtors, sizeof(arg->tsk->tsk_key_dtors), 1))
         goto fail;
 
     if (0 != ulinker_duplicate(arg->parent->tsk_linker, arg->tsk->tsk_linker, (void (*)(void *arg, void *old_map, void *new_map, size_t size, int))fork_dup_linker_cb, (void *)arg))
@@ -17096,6 +17139,16 @@ FUNCTION_DEFINE0(pid_t, fork) {
 
     // failure no longer allowed on parent
 
+    // The program's mappings are the child's too now (fork shares them),
+    // and either may outlive the other or unmap one: they are no longer
+    // the parent's alone to unmap when it goes (see task_maps_add). Only
+    // now that there is a child: a fork that failed shares nothing.
+    task_lock(current);
+    kfree(current->tsk_maps);
+    current->tsk_maps = NULL;
+    current->tsk_nmaps = 0;
+    task_unlock(current);
+
     pthread_mutex_lock(&arg->mtx);
     while (arg->pid == 0) {
         pthread_cond_wait(&arg->cond, &arg->mtx);
@@ -17228,6 +17281,17 @@ static void *tvm_thread_entry(struct pthread_create_arg *arg)
 // a stack set with pthread_attr_setstack and report its bottom, the top less
 // the size they keep: with no stack set, NULL (no size set either) or minus
 // the size.
+/*
+ * TVM's own code runs on a guest thread's stack too: every interposed call,
+ * signal dispatch, and a thread's way out of its task (from TVM's signal
+ * handler, through pthread_exit and the thread's teardown). A thread created
+ * with a small stack had too little left for it: node's SignalInspector
+ * (64 KB), leaving its semaphore wait as node exited, ran into its guard
+ * page holding TVM's heap lock, and the whole VM hung. So a thread gets at
+ * least this much.
+ */
+#define TVM_MIN_THREAD_STACK ((size_t)512 << 10)
+
 static size_t attr_stack_size(const pthread_attr_t *attr)
 {
     pthread_attr_t def;
@@ -17242,7 +17306,9 @@ static size_t attr_stack_size(const pthread_attr_t *attr)
     pthread_attr_getstacksize(attr, &size);
     if (attr == &def)
         pthread_attr_destroy(&def);
-    return own ? 0 : size;
+    if (own)
+        return 0;
+    return size < TVM_MIN_THREAD_STACK ? TVM_MIN_THREAD_STACK : size;
 }
 
 // Create a thread within a locked task.  The new thread gets the full TVM lifecycle
@@ -17427,34 +17493,193 @@ FUNCTION_DEFINE1(int, pthread_detach, pthread_t, thread) {
     return 0;
 }
 
+/*
+ * pthread keys, with the destructors TVM runs itself. The host's ran a key's
+ * destructor in its pthread_exit, after the thread had left its task:
+ * a native program's destructor freed the task's memory through the host's
+ * free() (the libc++abi in clang's thread pool: "pointer being freed was not
+ * allocated"), and an emulated program's would have been called natively.
+ * The host's key is made without one; the task records the destructor, which
+ * the exiting thread calls (pthread_exit) while it is still the task's, as
+ * any of its code. A thread taken down with its task (exit, a fatal signal)
+ * runs none, as with exit_group.
+ *
+ * The keys are the host's, of which there are PTHREAD_KEYS_MAX for the whole
+ * process: a task's go when it does, or execs (every C++ program makes one,
+ * for libc++abi's exception state); a forked child holds its parent's too,
+ * hence the count.
+ */
+static pthread_mutex_t keys_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned key_refs[TVM_KEYS_END];   // tasks holding each key
+
+static void task_keys_ref(struct task *t)
+{
+    pthread_mutex_lock(&keys_lock);
+    for (int k = 0; k < TVM_KEYS_END; k++)
+        if (t->tsk_keys[k])
+            key_refs[k]++;
+    pthread_mutex_unlock(&keys_lock);
+}
+
+static void key_unref_locked(int k)
+{
+    if (key_refs[k] && 0 == --key_refs[k])
+        pthread_key_delete((pthread_key_t)k);
+}
+
+static void task_keys_release(struct task *t)
+{
+    pthread_mutex_lock(&keys_lock);
+    for (int k = 0; k < TVM_KEYS_END; k++) {
+        if (t->tsk_keys[k]) {
+            t->tsk_keys[k] = 0;
+            key_unref_locked(k);
+        }
+        t->tsk_key_dtors[k] = NULL;
+    }
+    pthread_mutex_unlock(&keys_lock);
+}
+
+typedef void (*key_dtor_t)(void *);
+
+/*
+ * An exec's keys: the old program's are set aside before the new one loads
+ * and released once it has, as its mappings are. The new program's
+ * constructors make keys of their own (Bun's mimalloc keeps each thread's
+ * heap in one), and releasing every key the task held after the load let
+ * the host hand those out again: the next pthread_key_create() returned
+ * mimalloc's key, whose value it then overwrote, and the heap mimalloc
+ * found there was another allocation's memory.
+ */
+static void task_keys_stash(struct task *t, unsigned char *keys, key_dtor_t *dtors)
+{
+    task_lock(t);
+    memcpy(keys, t->tsk_keys, sizeof(t->tsk_keys));
+    memcpy(dtors, t->tsk_key_dtors, sizeof(t->tsk_key_dtors));
+    memset(t->tsk_keys, 0, sizeof(t->tsk_keys));
+    memset(t->tsk_key_dtors, 0, sizeof(t->tsk_key_dtors));
+    task_unlock(t);
+}
+
+// The exec failed: the keys the load made go, the old program's come back.
+static void task_keys_unstash(struct task *t, const unsigned char *keys, key_dtor_t const *dtors)
+{
+    task_keys_release(t);
+    task_lock(t);
+    memcpy(t->tsk_keys, keys, sizeof(t->tsk_keys));
+    memcpy(t->tsk_key_dtors, dtors, sizeof(t->tsk_key_dtors));
+    task_unlock(t);
+}
+
+// The exec succeeded: the old program's keys go.
+static void stashed_keys_release(const unsigned char *keys)
+{
+    pthread_mutex_lock(&keys_lock);
+    for (int k = 0; k < TVM_KEYS_END; k++)
+        if (keys[k])
+            key_unref_locked(k);
+    pthread_mutex_unlock(&keys_lock);
+}
+
+FUNCTION_DEFINE2(int, pthread_key_create, pthread_key_t *, key, key_dtor_t, destructor) {
+    int r = pthread_key_create(key, NULL);
+    if (r)
+        return r;
+    if (*key >= TVM_KEYS_END) {
+        // never seen; then the host's runs it, as it did
+        pthread_key_delete(*key);
+        return pthread_key_create(key, destructor);
+    }
+    // the task's lock first, as taskalloc() takes them; signals deferred, as
+    // a handler takes the task's lock too
+    tvm_sig_enter();
+    task_lock(current);
+    pthread_mutex_lock(&keys_lock);
+    key_refs[*key] = 1;
+    current->tsk_keys[*key] = 1;
+    current->tsk_key_dtors[*key] = destructor;
+    pthread_mutex_unlock(&keys_lock);
+    task_unlock(current);
+    tvm_sig_leave();
+    return 0;
+}
+
+FUNCTION_DEFINE1(int, pthread_key_delete, pthread_key_t, key) {
+    if (key >= TVM_KEYS_END || !current->tsk_keys[key])
+        return pthread_key_delete(key);
+    tvm_sig_enter();
+    task_lock(current);
+    pthread_mutex_lock(&keys_lock);
+    current->tsk_keys[key] = 0;
+    current->tsk_key_dtors[key] = NULL;
+    key_unref_locked((int)key);
+    pthread_mutex_unlock(&keys_lock);
+    task_unlock(current);
+    tvm_sig_leave();
+    return 0;
+}
+
+// The calling thread's key destructors, as POSIX has them: each key with a
+// destructor and a value gets NULL, then the destructor the value; again,
+// up to PTHREAD_DESTRUCTOR_ITERATIONS times, while destructors set values.
+static void run_key_destructors(void)
+{
+    for (int iter = 0; iter < PTHREAD_DESTRUCTOR_ITERATIONS; iter++) {
+        int ran = 0;
+        for (int k = 0; k < TVM_KEYS_END; k++) {
+            void (*dtor)(void *) = current->tsk_keys[k] ? current->tsk_key_dtors[k] : NULL;
+            if (!dtor)
+                continue;
+            void *value = pthread_getspecific((pthread_key_t)k);
+            if (!value)
+                continue;
+            pthread_setspecific((pthread_key_t)k, NULL);
+            if (0 != emulator_call(NULL, (uint64_t)dtor, (uint64_t)value, 0, 0, 0, 0, 0))
+                VMCALL(abort);
+            ran = 1;
+        }
+        if (!ran)
+            break;
+    }
+}
+
 FUNCTION_DEFINE_VOID1(pthread_exit, void *, retval) {
     tvm_sig_enter();
 
     task_lock(current);
     if (current->tsk_threads_cnt == 1) {
         task_unlock(current);
+        tvm_sig_leave();    // exit's own work takes its signals (verr)
         VMCALL(exit, (int) ((long) retval));
     }
+    task_unlock(current);
 
+    // while the thread is still the task's (see pthread_key_create)
+    run_key_destructors();
+
+    task_lock(current);
+    if (current->tsk_threads_cnt == 1) {
+        task_unlock(current);
+        tvm_sig_leave();    // exit's own work takes its signals (verr)
+        VMCALL(exit, (int) ((long) retval));
+    }
     detach_current_thread_and_exit(retval);
 }
 
 FUNCTION_DEFINE_VOID1(exit, int, status) {
     tvm_sig_enter();
-    task_lock(current);
-    exit_t exits[sizeof(current->tsk_exits)/sizeof(*current->tsk_exits)];
-    void *exit_args[sizeof(current->tsk_exits)/sizeof(*current->tsk_exits)];
-    memcpy(&exits, current->tsk_exits, sizeof(exits));
-    memcpy(&exit_args, current->tsk_exit_args, sizeof(exit_args));
-    memset(&current->tsk_exits, 0, sizeof(current->tsk_exits));
-    memset(&current->tsk_exit_args, 0, sizeof(current->tsk_exit_args));
-    task_unlock(current);
-
-    for (int i = 0; i < sizeof(current->tsk_exits)/sizeof(*current->tsk_exits); i++) {
-        if (exits[i]) {
-            if (0 != emulator_call(NULL, (uint64_t)exits[i], (uint64_t)exit_args[i], 0, 0, 0, 0, 0))
-                VMCALL(abort);
+    // the handlers, last registered first; taken from the task, so that
+    // one registered by a handler runs too, and none twice
+    for (;;) {
+        task_lock(current);
+        if (!current->tsk_nexits) {
+            task_unlock(current);
+            break;
         }
+        struct task_exit te = current->tsk_exits[--current->tsk_nexits];
+        task_unlock(current);
+        if (0 != emulator_call(NULL, (uint64_t)te.te_fn, (uint64_t)te.te_arg, 0, 0, 0, 0, 0))
+            VMCALL(abort);
     }
 
     // Flush with signals deliverable: a broken pipe here is a fatal SIGPIPE
@@ -17493,12 +17718,22 @@ FUNCTION_DEFINE_VOID0(abort) {
 // forever, so every `git clone https://...` hung.
 static int tvm_atexit(exit_t function, void *arg);
 
-#if defined(__linux__)
 // C++ static destructors: func(arg) at exit. The argument used to be
-// dropped, so every destructor ran on a NULL object.
+// dropped, so every destructor ran on a NULL object; on Darwin they went to
+// the host's __cxa_atexit, queued for the app's own exit, never the task's.
 typedef void (*cxa_dtor_t)(void *);
 FUNCTION_DEFINE3(int, __cxa_atexit, cxa_dtor_t, func, void *, arg, void *, dso_handle) {
     return tvm_atexit((exit_t)func, arg);
+}
+
+#if defined(__APPLE__)
+// thread_local destructors (libc++abi's __cxa_thread_atexit on Darwin):
+// dyld's would queue the guest function for its own thread teardown, to be
+// called natively there. Accepted and not run, for now.
+typedef void (*tlv_dtor_t)(void *);
+FUNCTION_DEFINE_VOID2(_tlv_atexit, tlv_dtor_t, func, void *, obj) {
+    (void)func;
+    (void)obj;
 }
 #endif
 
@@ -17516,21 +17751,23 @@ static int tvm_atexit(exit_t function, void *arg) {
     }
 
     task_lock(current);
-    for (int i = (sizeof(current->tsk_exits)/sizeof(*current->tsk_exits)) - 1; i >= 0; i--) {
-        if (!current->tsk_exits[i]) {
-            current->tsk_exits[i] = function;
-            current->tsk_exit_args[i] = arg;
+    if (current->tsk_nexits == current->tsk_exits_cap) {
+        size_t cap = current->tsk_exits_cap ? current->tsk_exits_cap * 2 : 32;
+        struct task_exit *n = krealloc(current->tsk_exits, cap * sizeof(*n));
+        if (!n) {
             task_unlock(current);
             tvm_sig_leave();
-            return 0;
+            errno = ENOMEM;
+            return -1;
         }
+        current->tsk_exits = n;
+        current->tsk_exits_cap = cap;
     }
+    current->tsk_exits[current->tsk_nexits++] = (struct task_exit){ function, arg };
     task_unlock(current);
 
     tvm_sig_leave();
-
-    errno = ENOMEM;
-    return -1;
+    return 0;
 }
 
 FUNCTION_DEFINE_NORET_VA2(errx, int, eval, const char *, fmt) {
@@ -19062,45 +19299,67 @@ do_exec:
     current->tsk_linker = new_linker;
     current_thread->thr_emulator = new_emulator;
 
+    // The old program's exit handlers go before the new one's constructors
+    // run (ulinker_dlopen): a C++ static object's destructor, or a
+    // constructor's atexit(), is registered there, and clearing the handlers
+    // after the load (as was done) dropped them, so no static destructor of
+    // a program ever ran. Put back if the exec fails.
+    struct task_exit *old_exits;
+    size_t old_nexits, old_exits_cap;
+    // and its mappings (see mmap): the new one's start with its constructors
+    struct task_map *old_maps;
+    size_t old_nmaps;
+    task_lock(current);
+    old_maps = current->tsk_maps;
+    old_nmaps = current->tsk_nmaps;
+    current->tsk_maps = NULL;
+    current->tsk_nmaps = 0;
+    old_exits = current->tsk_exits;
+    old_nexits = current->tsk_nexits;
+    old_exits_cap = current->tsk_exits_cap;
+    current->tsk_exits = NULL;
+    current->tsk_nexits = current->tsk_exits_cap = 0;
+    task_unlock(current);
+    // and its pthread keys (see task_keys_stash)
+    unsigned char old_keys[TVM_KEYS_END];
+    key_dtor_t old_key_dtors[TVM_KEYS_END];
+    task_keys_stash(current, old_keys, old_key_dtors);
+
     main_func_t main_func = find_program(pathname);
     if (!main_func) {
-
+        int err = 0;
         int dlflags = RTLD_NOW | RTLD_NEEDMAIN | (is_noemu_binary(pathname) ? RTLD_NOEMU : 0);
         void *handle = ulinker_dlopen(new_linker, pathname, dlflags);
+        void *entry = handle ? ulinker_dlsym(new_linker, handle, "main", 1) : NULL;
         if (!handle) {
-            current->tsk_linker = old_linker;
-            current_thread->thr_emulator = old_emulator;
-            emulator_context_destroy(new_emulator);
-            ulinker_destroy(new_linker);
-            tvm_sig_leave();
-            errno = is_script ? ENOENT : ENOEXEC;
-            return -1;
-        }
-
-        void *entry = ulinker_dlsym(new_linker, handle, "main", 1);
-        if (!entry) {
+            err = is_script ? ENOENT : ENOEXEC;
+        } else if (!entry) {
             INFO("failed to load executable library \"%s\": symbol \"main\" not found", pathname);
+            err = EINVAL;
+        }
+        if (err) {
+            // the old program back as it was
+            task_lock(current);
+            kfree(current->tsk_exits);  /* the failed load's */
+            current->tsk_exits = old_exits;
+            current->tsk_nexits = old_nexits;
+            current->tsk_exits_cap = old_exits_cap;
+            task_unlock(current);
+            task_maps_unmap(current);
+            task_lock(current);
+            current->tsk_maps = old_maps;
+            current->tsk_nmaps = old_nmaps;
+            task_unlock(current);
+            task_keys_unstash(current, old_keys, old_key_dtors);
             current->tsk_linker = old_linker;
             current_thread->thr_emulator = old_emulator;
             emulator_context_destroy(new_emulator);
             ulinker_destroy(new_linker);
-            errno = EINVAL;
             tvm_sig_leave();
+            errno = err;
             return -1;
         }
-
         main_func = (main_func_t)entry;
-    }
-
-    if (!main_func) {
-        INFO("  failed(ENOENT)");
-        current->tsk_linker = old_linker;
-        current_thread->thr_emulator = old_emulator;
-        emulator_context_destroy(new_emulator);
-        ulinker_destroy(new_linker);
-        errno = ENOENT;
-        tvm_sig_leave();
-        return -1;
     }
 
     // No failing from here!
@@ -19110,7 +19369,15 @@ do_exec:
 
     // cleanup old emulator and linker
     emulator_context_destroy(old_emulator);
+    kfree(old_exits);   // the old program's exit handlers: its code is gone
     ulinker_destroy(old_linker);
+
+    // the old program's pthread keys: their destructors were its code
+    stashed_keys_release(old_keys);
+    // and its mappings
+    for (size_t i = 0; i < old_nmaps; i++)
+        munmap((void *)old_maps[i].start, old_maps[i].end - old_maps[i].start);
+    kfree(old_maps);
 
     // we've possibly unloaded the caller
     // gotta make sure the unwinder won't crash by setting the previous frame pointers to NULL (return address is unmapped!)
@@ -19131,8 +19398,6 @@ do_exec:
     task_lock(current);
     memset(current->tsk_comm, 0, sizeof(current->tsk_comm));
     strncpy(current->tsk_comm, basename, sizeof(current->tsk_comm) - 1);
-    memset(&current->tsk_exits, 0, sizeof(current->tsk_exits));
-    memset(&current->tsk_exit_args, 0, sizeof(current->tsk_exit_args));
     task_unlock(current);
 
     // close all file-descriptors marked as CLOEXEC
@@ -20005,7 +20270,134 @@ retry:
     return r;
 }
 
+/*
+ * A task's mappings are unmapped with it. They were not: a program's mmap()s
+ * outlived it, as process exit has no unmapping of its own here. clang maps
+ * every header it reads and, run with -disable-free, never unmaps them: 46
+ * mappings left behind by each compile of a small C++ file, the address
+ * space growing without end in a long-lived VM. The task records what its
+ * program maps (not TVM's own mappings: ulinker unmaps its images itself)
+ * and munmap() takes it out; what is left goes with the task, or with the
+ * program at exec. Not after a fork, though: the child shares every
+ * mapping its parent had (fork copies only the TVM heap and the stack), and
+ * an unmap by either, at its exit or exec, went under the other (a Python
+ * worker outliving its parent, its arenas mmap'd); worse, a range one of
+ * them unmapped and something else then mapped again was unmapped by the
+ * other later. So a fork leaves both without those mappings recorded, as
+ * before, and each records what it maps afterwards.
+ */
+static void task_maps_remove_locked(struct task *t, uintptr_t start, uintptr_t end)
+{
+    for (size_t i = 0; i < t->tsk_nmaps; ) {
+        struct task_map *m = &t->tsk_maps[i];
+        if (end <= m->start || start >= m->end) {
+            i++;
+            continue;
+        }
+        if (start > m->start && end < m->end) {
+            // a hole in the middle: split
+            struct task_map *n = krealloc(t->tsk_maps, sizeof(*n) * (t->tsk_nmaps + 1));
+            if (!n) {
+                m->end = start;   // keep the head; the tail is forgotten
+                i++;
+                continue;
+            }
+            t->tsk_maps = n;
+            m = &t->tsk_maps[i];
+            t->tsk_maps[t->tsk_nmaps++] = (struct task_map){ end, m->end };
+            m->end = start;
+            i++;
+            continue;
+        }
+        if (start > m->start)
+            m->end = start;
+        else if (end < m->end)
+            m->start = end;
+        else {
+            t->tsk_maps[i] = t->tsk_maps[--t->tsk_nmaps];
+            continue;
+        }
+        i++;
+    }
+}
+
+static void task_maps_add(struct task *t, void *addr, size_t length, int fixed)
+{
+    size_t pagesz = (size_t)getpagesize();
+    uintptr_t start = (uintptr_t)addr, end = (start + length + pagesz - 1) & ~(uintptr_t)(pagesz - 1);
+    task_lock(t);
+    if (fixed)
+        task_maps_remove_locked(t, start, end);
+    struct task_map *n = krealloc(t->tsk_maps, sizeof(*n) * (t->tsk_nmaps + 1));
+    if (n) {
+        t->tsk_maps = n;
+        t->tsk_maps[t->tsk_nmaps++] = (struct task_map){ start, end };
+    }
+    task_unlock(t);
+}
+
+static void task_maps_unmap(struct task *t)
+{
+    for (size_t i = 0; i < t->tsk_nmaps; i++)
+        munmap((void *)t->tsk_maps[i].start, t->tsk_maps[i].end - t->tsk_maps[i].start);
+    kfree(t->tsk_maps);
+    t->tsk_maps = NULL;
+    t->tsk_nmaps = 0;
+}
+
+FUNCTION_DEFINE2(int, munmap, void *, addr, size_t, length) {
+    // Signals deferred from before the unmap: a handler takes the task's
+    // lock too, and a teardown between the unmap and its record's removal
+    // would unmap the range again at reaping, by then maybe another's.
+    tvm_sig_enter();
+    int r = munmap(addr, length);
+    if (r == 0) {
+        size_t pagesz = (size_t)getpagesize();
+        uintptr_t start = (uintptr_t)addr, end = (start + length + pagesz - 1) & ~(uintptr_t)(pagesz - 1);
+        task_lock(current);
+        task_maps_remove_locked(current, start, end);
+        task_unlock(current);
+    }
+    int err = errno;
+    tvm_sig_leave();    // a handler it runs may set errno
+    errno = err;
+    return r;
+}
+
+static void *task_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset, int track);
+
+/*
+ * Whether [addr, addr + length) touches a thread stack of TVM's (its guard
+ * page included). A program may map over its own stack's guard: Rust's
+ * runtime puts its stack guard just below the main thread's stack
+ * (MAP_FIXED, then PROT_NONE). That page is the stack's, which TVM unmaps
+ * with the stack; recorded as the task's mapping as well, it was unmapped a
+ * second time when the task was reaped -- a hole by then, which the kernel
+ * punishes (EXC_GUARD, the whole process: ripgrep under Claude Code), or a
+ * page of the next thread's stack.
+ */
+static int range_on_tvm_stack(uintptr_t addr, size_t length)
+{
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    int on = 0;
+    struct tvm_stack *st;
+    pthread_mutex_lock(&stacks_lock);
+    list_for_each_entry(st, &stacks, st_list) {
+        uintptr_t lo = (uintptr_t)st->st_base - pg, hi = (uintptr_t)st->st_base + st->st_size;
+        if (addr < hi && lo < addr + length) {
+            on = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&stacks_lock);
+    return on;
+}
+
 FUNCTION_DEFINE6(void *, mmap, void *, addr, size_t, length, int, prot, int, flags, int, fd, off_t, offset) {
+    return task_mmap(addr, length, prot, flags, fd, offset, 1);
+}
+
+static void *task_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset, int track) {
     struct file *file = NULL;
     
     tvm_sig_enter();
@@ -20035,7 +20427,10 @@ FUNCTION_DEFINE6(void *, mmap, void *, addr, size_t, length, int, prot, int, fla
     
     if (file)
         file_unlock(file, 1);
-    
+
+    if (track && ret != MAP_FAILED && !((flags & MAP_FIXED) && range_on_tvm_stack((uintptr_t)ret, length)))
+        task_maps_add(current, ret, length, flags & MAP_FIXED);
+
     tvm_sig_leave();
 
     return ret;
@@ -20903,7 +21298,7 @@ FUNCTION_DEFINE2(int, eventfd_write, int, fd, eventfd_t, value) {
  * stream in place of a glibc FILE (fseeko64/ftello64: curl).
  */
 FUNCTION_DEFINE6(void *, mmap64, void *, addr, size_t, length, int, prot, int, flags, int, fd, off64_t, offset) {
-    return VMCALL(mmap, addr, length, prot, flags, fd, offset);
+    return task_mmap(addr, length, prot, flags, fd, offset, 1);
 }
 
 FUNCTION_DEFINE2(int, statfs64, const char *, pathname, struct statfs64 *, buf) {
