@@ -1710,6 +1710,8 @@ struct task {
     struct thread *tsk_exiting_thread; // thread running terminate_current_locked; written under tasks_lock+tsk_lock, read with __atomic (lock-free checks in tvm_sig_leave/waitpid)
     mode_t tsk_umask; // per-task umask (real umask is process-wide, can't share across tasks)
     unsigned tsk_rlocks; // POSIX record locks held (entries in rlocks owned by this task, see fcntl_rlock)
+    siginfo_t tsk_chld_info; // the SIGCHLD a child's exit sent (si_code, si_status, si_pid), see terminate_current_locked; under tsk_lock
+    int tsk_chld_valid;
 };
 
 struct thread {
@@ -1727,6 +1729,7 @@ struct thread {
     sigset_t thr_sigmask;  // virtual signal mask (sigprocmask)
     int thr_wake[2];  // a non-blocking pipe an F_SETLKW sleeps on, made on the thread's first (thread_wake_fd); -1 until then
     struct tvm_stack *thr_stack;  // the stack TVM allocated the thread, if (see stack_alloc)
+    int thr_sigkill;  // the SIGCONT on its way to the thread is a SIGKILL (see thread_signal; atomic)
 };
 
 static struct rmem_arena *global_arena = NULL;
@@ -2733,6 +2736,22 @@ static int stop_signal_dropped(int signum, pid_t pid)
 
 static int task_signal_ignored_locked(struct task *t, int signum);
 
+// Signal a task's thread through the host. SIGKILL cannot be sent as it is:
+// it cannot be caught either, and on a host thread it is the whole host
+// process's, which the kernel kills at once -- every task, every session,
+// the app. kill -9 of any task did that. It travels as a SIGCONT marked on
+// the thread (thr_sigkill), which signal_handler takes for a SIGKILL of the
+// task, dispatched (or deferred) like any other signal. A real SIGCONT
+// arriving with it is absorbed, the task being killed anyway.
+static int thread_signal(struct thread *thr, int signum)
+{
+    if (signum == SIGKILL) {
+        __atomic_store_n(&thr->thr_sigkill, 1, __ATOMIC_RELEASE);
+        signum = SIGCONT;
+    }
+    return pthread_kill(thr->thr_pthread, signum);
+}
+
 /**
  * needs tasks_lock and t locked.
  * Prefers delivering to a thread that isn't in a signal-deferred section.
@@ -2767,7 +2786,7 @@ static int task_kill_locked(struct task *t, int signum) {
         if (!fallback)
             fallback = thr;
         if (!__atomic_load_n(&thr->thr_sig_blocked, __ATOMIC_ACQUIRE)) {
-            r = pthread_kill(thr->thr_pthread, signum);
+            r = thread_signal(thr, signum);
             goto delivered;
         }
     }
@@ -2778,7 +2797,7 @@ static int task_kill_locked(struct task *t, int signum) {
     // gets drained on the next tvm_sig_leave().
     if (!fallback)
         panic("fallback thread NULL");
-    r = pthread_kill(fallback->thr_pthread, signum);
+    r = thread_signal(fallback, signum);
 
 delivered:
     // pthread_cond_wait is not EINTR-interruptible, so a thread sleeping in
@@ -2926,6 +2945,21 @@ static void task_record_rusage(struct task *t)
     timeval_sub(&t->tsk_rusage.ru_stime, &t->tsk_rusage_base.ru_stime);
 }
 
+// What a child's wait status says, as SIGCHLD's siginfo and waitid() say it.
+static void chld_siginfo(siginfo_t *i, pid_t pid, int status)
+{
+    i->si_signo = SIGCHLD;
+    i->si_pid = pid;
+    i->si_uid = getuid();
+    if (WIFSIGNALED(status)) {
+        i->si_code = WCOREDUMP(status) ? CLD_DUMPED : CLD_KILLED;
+        i->si_status = WTERMSIG(status);
+    } else {
+        i->si_code = CLD_EXITED;
+        i->si_status = WEXITSTATUS(status);
+    }
+}
+
 __attribute__((noreturn))
 static void terminate_current_locked(int result)
 {
@@ -2954,6 +2988,7 @@ static void terminate_current_locked(int result)
 
     // Decide now; `current` may be cleared before the exit below.
     int is_init = (current == main_task);
+    pid_t exiting_pid = current->tsk_pid;
     struct tvm_stack *stack = current_thread->thr_stack;
 
     // Destroy this task's timers so the vtimer manager spawns no new callbacks.
@@ -3063,8 +3098,17 @@ static void terminate_current_locked(int result)
         current = NULL;
     }
 
-    if (notify_parent)
+    if (notify_parent) {
+        // What a SIGCHLD handler's siginfo tells about the child (see
+        // signal_dispatch). The host's, from the pthread_kill that carries
+        // the signal, said nothing of it: si_code and si_status 0, which
+        // toybox's timeout reads as a child killed by signal 0, so every
+        // `timeout N cmd` exited 128 whatever cmd did.
+        memset(&parent->tsk_chld_info, 0, sizeof(parent->tsk_chld_info));
+        chld_siginfo(&parent->tsk_chld_info, exiting_pid, result);
+        parent->tsk_chld_valid = 1;
         task_kill_locked(parent, SIGCHLD);  // best-effort; parent may have already exited
+    }
 
     // parent may be blocked on waitpid but no more pids, wake him up!
     // broadcast, not signal: multiple parent threads can wait for different
@@ -4304,7 +4348,11 @@ static void signal_dispatch(int signum, siginfo_t *siginfo, ucontext_t *ucontext
             INFO("signum=%d at %p pc=0x%lx lr=0x%lx si_code=%d in_emu=%d sigblk=%d depth=%d", signum, siginfo->si_addr, fault_pc, fault_lr, siginfo->si_code, tvm_in_emu, tvm_sig_blocked, tvm_sig_depth);
             dump_stacktrace();
         }
-        else if (signum != SIGCHLD) {
+        // not the SIGCONT terminate_current_locked pokes the task's other
+        // threads with, every 500 us until they leave: a line each flooded
+        // the app's console and hung its UI
+        else if (signum != SIGCHLD &&
+                 !(signum == SIGCONT && __atomic_load_n(&current->tsk_exiting_thread, __ATOMIC_ACQUIRE))) {
             INFO("signum=%d", signum);
             if (signum == SIGABRT)
                 dump_stacktrace();
@@ -4316,6 +4364,14 @@ static void signal_dispatch(int signum, siginfo_t *siginfo, ucontext_t *ucontext
     task_lock(current);
 
     struct sigaction *act = current->tsk_sighandlers + signum;
+
+    // a child's exit: its siginfo, not the host's (terminate_current_locked)
+    siginfo_t chld_info;
+    if (signum == SIGCHLD && current->tsk_chld_valid) {
+        chld_info = current->tsk_chld_info;
+        current->tsk_chld_valid = 0;
+        siginfo = &chld_info;
+    }
 
     // need to figure out what to do first
     int whatdo = SAD_CTCH;
@@ -4398,10 +4454,18 @@ static void signal_dispatch(int signum, siginfo_t *siginfo, ucontext_t *ucontext
 // The lowest pending signal the thread does not block, cleared from *pending; 0 if none
 static int sig_take(uint32_t *pending)
 {
-    uint32_t p = __atomic_load_n(pending, __ATOMIC_ACQUIRE);
-    for (int sig = 1; sig < MAX_SIGNALS; sig++) {
+    // Every return from an intercepted call drains (tvm_sig_leave), and a
+    // malloc-heavy program makes millions of them with nothing pending:
+    // look at the set bits only (scanning all 31 signals each time was a
+    // third of such a program's run time).
+    uint32_t p = __atomic_load_n(pending, __ATOMIC_ACQUIRE) & ~1u;
+    while (p) {
+        int sig = __builtin_ctz(p);
         uint32_t bit = 1u << sig;
-        if ((p & bit) && !sigismember(&current_thread->thr_sigmask, sig)
+        p &= ~bit;
+        if (sig >= MAX_SIGNALS)
+            break;
+        if (!sigismember(&current_thread->thr_sigmask, sig)
             && (__atomic_fetch_and(pending, ~bit, __ATOMIC_ACQ_REL) & bit))
             return sig;
     }
@@ -4504,6 +4568,16 @@ static void signal_handler(int signum, siginfo_t *siginfo, void *ucontext)
     }
 
     int hardware_fault = siginfo->si_code > 0 && (signum == SIGSEGV || signum == SIGBUS || signum == SIGILL || signum == SIGFPE);
+
+    // a SIGKILL, which travels as SIGCONT (thread_signal)
+    siginfo_t kill_info;
+    if (signum == SIGCONT && current_thread &&
+        __atomic_exchange_n(&current_thread->thr_sigkill, 0, __ATOMIC_ACQ_REL)) {
+        signum = SIGKILL;
+        kill_info = *siginfo;
+        kill_info.si_signo = SIGKILL;
+        siginfo = &kill_info;
+    }
 
     if (hardware_fault && tvm_in_emu)
         panic("crash in emulator");
@@ -12040,6 +12114,14 @@ static void tvm_exec_initrc(const char *path)
 // An arena abort (a guest's free of memory the VM did not allocate) ends the
 // task, as the guest's own abort() would, not the whole VM.
 static void rmem_abort_cb(void) {
+    // A guest's bad free() or realloc() aborts inside its signal-deferred
+    // section (around the arena's lock, which rmem has released by now):
+    // left deferred, the SIGABRT would wait for a tvm_sig_leave() that
+    // abort's _exit() never reaches, and the task would exit 1 instead of
+    // dying by the signal. The section is left first.
+    if (TVM_TLS_PEEK())
+        while (tvm_sig_blocked > 0)
+            tvm_sig_leave();
     VMCALL(abort);
 }
 
@@ -12339,10 +12421,40 @@ struct rmem_ops rmem_ops = {
 
 // NOTE: we want to support destroying a linker from a different task, but we can safely assume no task wil dlopen for another so `VERIFY(arg == current);` is legit
 
-static void *ulinker_malloc(void *arg, size_t size)             { return rmem_arena_alloc(ULINKER_ARENA(arg), size); }
-static void  ulinker_free(void *arg, void *ptr)                 { rmem_arena_free(ULINKER_ARENA(arg), ptr); }
-static void *ulinker_realloc(void *arg, void *ptr, size_t size) { return rmem_arena_realloc(ULINKER_ARENA(arg), ptr, size); }
+// Signals deferred around the arena's lock (see tvm_calloc) on a thread TVM
+// knows: the linker allocates from a program's own code too, on a thread's
+// first touch of a thread-local variable (ulinker_tlv_allocate).
+static void *ulinker_malloc(void *arg, size_t size)
+{
+    int t = TVM_TLS_PEEK() != NULL;
+    if (t)
+        tvm_sig_enter();
+    void *p = rmem_arena_alloc(ULINKER_ARENA(arg), size);
+    if (t)
+        tvm_sig_leave();
+    return p;
+}
 
+static void ulinker_free(void *arg, void *ptr)
+{
+    int t = TVM_TLS_PEEK() != NULL;
+    if (t)
+        tvm_sig_enter();
+    rmem_arena_free(ULINKER_ARENA(arg), ptr);
+    if (t)
+        tvm_sig_leave();
+}
+
+static void *ulinker_realloc(void *arg, void *ptr, size_t size)
+{
+    int t = TVM_TLS_PEEK() != NULL;
+    if (t)
+        tvm_sig_enter();
+    void *p = rmem_arena_realloc(ULINKER_ARENA(arg), ptr, size);
+    if (t)
+        tvm_sig_leave();
+    return p;
+}
 static int     ulinker_open(void *arg, const char *name)                { VERIFY(arg == current); return VMCALL(open, name, O_RDONLY); }
 static int     ulinker_close(void *arg, int fd)                         { VERIFY(arg == current); return VMCALL(close, fd); }
 static ssize_t ulinker_read(void *arg, int fd, void *buf, size_t count) { VERIFY(arg == current); return VMCALL(read, fd, buf, count); }
@@ -17409,7 +17521,11 @@ FUNCTION_DEFINE2(int, pthread_kill, pthread_t, thread, int, sig) {
     struct tvm_stack *st;
     list_for_each_entry(st, &stacks, st_list)
         live |= pthread_equal(st->st_pthread, thread);
-    if (live)
+    if (live && stop_signal_dropped(sig, current->tsk_pid))
+        ret = 0;
+    else if (live && sig == SIGKILL)
+        ret = thread_signal(current_thread, sig);   // the task's, whichever thread
+    else if (live)
         ret = pthread_kill(thread, sig);
     pthread_mutex_unlock(&stacks_lock);
     task_unlock(current);
@@ -17886,7 +18002,9 @@ FUNCTION_DEFINE1(pid_t, wait, int *, wstatus) {
     return VMCALL(waitpid, -1, wstatus, 0);
 }
 
-static pid_t tvm_wait4(pid_t pid, int *wstatus, int options, struct rusage *ru)
+// nowait: report the child but leave it a zombie, to be waited for again
+// (waitid's WNOWAIT).
+static pid_t tvm_wait_ex(pid_t pid, int *wstatus, int options, struct rusage *ru, int nowait)
 {
     struct task *zombiet = NULL;
     int found;
@@ -17945,6 +18063,17 @@ static pid_t tvm_wait4(pid_t pid, int *wstatus, int options, struct rusage *ru)
     }
 
     task_lock(zombiet);
+    if (nowait) {
+        pid_t childpid = zombiet->tsk_pid;
+        if (wstatus)
+            *wstatus = zombiet->tsk_result;
+        if (ru)
+            *ru = zombiet->tsk_rusage;
+        task_unlock(zombiet);
+        pthread_mutex_unlock(&tasks_lock);
+        tvm_sig_leave();
+        return childpid;
+    }
     // Claim the zombie AND remove it from the task list atomically under
     // tasks_lock, before dropping the lock for pthread_join. TS_REAPED alone
     // left a window: between here and taskfreelastref()'s list_del (after the
@@ -17987,8 +18116,47 @@ static pid_t tvm_wait4(pid_t pid, int *wstatus, int options, struct rusage *ru)
     return childpid;
 }
 
+static pid_t tvm_wait4(pid_t pid, int *wstatus, int options, struct rusage *ru)
+{
+    return tvm_wait_ex(pid, wstatus, options, ru, 0);
+}
+
 FUNCTION_DEFINE3(pid_t, waitpid, pid_t, pid, int *, wstatus, int, options) {
     return tvm_wait4(pid, wstatus, options, NULL);
+}
+
+// waitid(2) on TVM's children. It went to the host's, which waited for the
+// host process's own children (Python's os.waitid(P_ALL, ...) reaped one of
+// those, with a host pid). Tasks do not stop or continue, so WEXITED is the
+// only state there is to wait for.
+FUNCTION_DEFINE4(int, waitid, idtype_t, idtype, id_t, id, siginfo_t *, infop, int, options) {
+    pid_t pid;
+    switch (idtype) {
+        case P_PID:  pid = (pid_t)id; break;
+        case P_PGID: pid = id ? -(pid_t)id : 0; break;
+        case P_ALL:  pid = -1; break;
+        default:
+            errno = EINVAL;
+            return -1;
+    }
+    if (!infop || !(options & (WEXITED | WSTOPPED | WCONTINUED))) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(infop, 0, sizeof(*infop));
+    if (!(options & WEXITED)) {
+        if (options & WNOHANG)
+            return 0;   // no child will ever be in the state asked for
+        errno = EINVAL;
+        return -1;
+    }
+
+    int status;
+    pid_t r = tvm_wait_ex(pid, &status, options & WNOHANG, NULL, (options & WNOWAIT) != 0);
+    if (r <= 0)
+        return r;   // -1 (ECHILD, EINTR), or 0: WNOHANG with none, infop zeroed
+    chld_siginfo(infop, r, status);
+    return 0;
 }
 
 // Not interposed before: toybox time's wait4() went to the host libc, which
@@ -18146,7 +18314,7 @@ FUNCTION_DEFINE1(int, raise, int, sig) {
         return 0;
     }
 
-    int r = pthread_kill(pthread_self(), sig);
+    int r = sig == SIGKILL ? thread_signal(current_thread, sig) : pthread_kill(pthread_self(), sig);
     if (r != 0) {
         errno = r;
         r = -1;
@@ -19768,7 +19936,13 @@ FUNCTION_DEFINE2(void *, calloc, size_t, nmemb, size_t, size) {
         return NULL;
     }
 
+    // Signals deferred while the arena's lock is held: one dispatched in
+    // there that frees from the arena too (a SIGKILL's teardown frees the
+    // task's streams) waited for the lock its own thread held, with
+    // tasks_lock, and the whole VM with it (bash's `sleep & kill -9 $!`).
+    tvm_sig_enter();
     void *p = rmem_arena_alloc(ar, total);
+    tvm_sig_leave();
     if (NULL == p)
         return NULL;
     
@@ -19785,7 +19959,9 @@ FUNCTION_DEFINE_VOID1(free, void *, ptr) {
     if (!ar)
         panic("free for task without arena %p", current);
 
+    tvm_sig_enter();    // the arena's lock (see tvm_calloc)
     rmem_arena_free(ar, ptr);
+    tvm_sig_leave();
 }
 
 /*
@@ -19803,7 +19979,10 @@ static void *tvm_memalign(size_t alignment, size_t size)
         errno = ENOMEM;
         return NULL;
     }
-    return rmem_arena_memalign(ar, alignment, size);
+    tvm_sig_enter();    // the arena's lock (see tvm_calloc)
+    void *p = rmem_arena_memalign(ar, alignment, size);
+    tvm_sig_leave();
+    return p;
 }
 
 FUNCTION_DEFINE3(int, posix_memalign, void **, memptr, size_t, alignment, size_t, size) {
@@ -19883,7 +20062,10 @@ FUNCTION_DEFINE2(void *, realloc, void *, ptr, size_t, size) {
             size = 1;
 #endif
     }
-    return rmem_arena_realloc(ar, ptr, size);
+    tvm_sig_enter();    // the arena's lock (see tvm_calloc)
+    void *p = rmem_arena_realloc(ar, ptr, size);
+    tvm_sig_leave();
+    return p;
 }
 
 FUNCTION_DEFINE1(char *, strdup, const char *, s) {
@@ -20751,6 +20933,29 @@ FUNCTION_DEFINE2(int, getitimer, ITIMER_WHICH_T, which, struct itimerval *, curr
 
     itimerspec_to_itimerval(&its, curr_value);
     return 0;
+}
+
+// alarm() and ualarm() on the task's ITIMER_REAL (setitimer above). The
+// host's set the host process's timer: libc implements them with its own
+// setitimer (glibc's alarm is the syscall), which TVM never saw, and the
+// SIGALRM went to the host process, whose default action ended every task
+// at once (Python's signal.alarm in any task).
+FUNCTION_DEFINE1(unsigned int, alarm, unsigned int, seconds) {
+    struct itimerval nv = { .it_value = { .tv_sec = seconds } }, ov;
+    if (0 != __tvm_setitimer(ITIMER_REAL, &nv, &ov))
+        return 0;
+    // what is left of the earlier alarm, rounded up as BSD's alarm() does
+    return (unsigned int)ov.it_value.tv_sec + (ov.it_value.tv_usec ? 1 : 0);
+}
+
+FUNCTION_DEFINE2(useconds_t, ualarm, useconds_t, usecs, useconds_t, interval) {
+    struct itimerval nv = {
+        .it_value = { .tv_sec = usecs / 1000000, .tv_usec = usecs % 1000000 },
+        .it_interval = { .tv_sec = interval / 1000000, .tv_usec = interval % 1000000 },
+    }, ov;
+    if (0 != __tvm_setitimer(ITIMER_REAL, &nv, &ov))
+        return (useconds_t)-1;
+    return (useconds_t)(ov.it_value.tv_sec * 1000000 + ov.it_value.tv_usec);
 }
 
 #if defined(__linux__)
