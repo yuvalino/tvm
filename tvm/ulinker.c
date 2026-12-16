@@ -1920,7 +1920,13 @@ static struct ulinker_ops uo = {
 
     .uo_dlopen = dlopen_wrapper,
     .uo_dlclose = dlclose_wrapper,
+
+    .uo_mutex_lock = pthread_mutex_lock,
+    .uo_mutex_unlock = pthread_mutex_unlock,
 };
+
+#define LOCK(_m)   uo.uo_mutex_lock(_m)
+#define UNLOCK(_m) uo.uo_mutex_unlock(_m)
 
 /* ------------------- GDB JIT Interface ------------------- */
 
@@ -1971,7 +1977,7 @@ static int gdb_jit = 1;
 
 void gdb_jit_register(struct jit_code_entry *entry)
 {
-    pthread_mutex_lock(&__jit_debug_descriptor_mtx);
+    LOCK(&__jit_debug_descriptor_mtx);
 
     entry->prev = NULL;
     entry->next = __jit_debug_descriptor.first_entry;
@@ -1982,12 +1988,12 @@ void gdb_jit_register(struct jit_code_entry *entry)
     __jit_debug_descriptor.action_flag = JIT_REGISTER_FN;
     __jit_debug_register_code();
 
-    pthread_mutex_unlock(&__jit_debug_descriptor_mtx);
+    UNLOCK(&__jit_debug_descriptor_mtx);
 }
 
 void gdb_jit_unregister(struct jit_code_entry *entry)
 {
-    pthread_mutex_lock(&__jit_debug_descriptor_mtx);
+    LOCK(&__jit_debug_descriptor_mtx);
     
     if (entry->prev)
         entry->prev->next = entry->next;
@@ -2000,7 +2006,7 @@ void gdb_jit_unregister(struct jit_code_entry *entry)
     __jit_debug_descriptor.relevant_entry = entry;
     __jit_debug_descriptor.action_flag = JIT_UNREGISTER_FN;
     __jit_debug_register_code();
-    pthread_mutex_unlock(&__jit_debug_descriptor_mtx);
+    UNLOCK(&__jit_debug_descriptor_mtx);
 }
 
 /* -------------------- Linker Instance -------------------- */
@@ -2025,8 +2031,8 @@ struct ulinker {
     char ul_exec_dir[DLINFO_PATH_LEN];
 };
 
-#define DLINFO_LOCK(_ul)   pthread_mutex_lock(&(_ul)->ul_dlinfo_mtx)
-#define DLINFO_UNLOCK(_ul) pthread_mutex_unlock(&(_ul)->ul_dlinfo_mtx)
+#define DLINFO_LOCK(_ul)   LOCK(&(_ul)->ul_dlinfo_mtx)
+#define DLINFO_UNLOCK(_ul) UNLOCK(&(_ul)->ul_dlinfo_mtx)
 
 /* -------------------- Parked Image Slots -------------------- */
 
@@ -2106,7 +2112,7 @@ static int image_slot_key_eq(const struct image_slot_key *a, const struct image_
 static void * __attribute__((unused)) image_slot_take(const struct image_slot_key *key)
 {
     void *base = NULL;
-    pthread_mutex_lock(&g_image_slots_mtx);
+    LOCK(&g_image_slots_mtx);
     for (int i = 0; i < IMAGE_SLOTS_MAX; i++) {
         if (g_image_slots[i].in_use && image_slot_key_eq(&g_image_slots[i].key, key)) {
             base = g_image_slots[i].base;
@@ -2114,7 +2120,7 @@ static void * __attribute__((unused)) image_slot_take(const struct image_slot_ke
             break;
         }
     }
-    pthread_mutex_unlock(&g_image_slots_mtx);
+    UNLOCK(&g_image_slots_mtx);
     return base;
 }
 
@@ -2130,7 +2136,7 @@ static int __attribute__((unused)) image_slot_put(const struct image_slot_key *k
 {
     void *evict_base = NULL;
     size_t evict_size = 0;
-    pthread_mutex_lock(&g_image_slots_mtx);
+    LOCK(&g_image_slots_mtx);
     int idx = -1, oldest = -1;
     for (int i = 0; i < IMAGE_SLOTS_MAX; i++) {
         if (!g_image_slots[i].in_use) {
@@ -2149,7 +2155,7 @@ static int __attribute__((unused)) image_slot_put(const struct image_slot_key *k
     g_image_slots[idx].seq = ++g_image_slot_seq;
     g_image_slots[idx].key = *key;
     g_image_slots[idx].base = base;
-    pthread_mutex_unlock(&g_image_slots_mtx);
+    UNLOCK(&g_image_slots_mtx);
 
     if (evict_base)
         uo.uo_munmap(NULL, evict_base, evict_size);
@@ -4856,11 +4862,11 @@ static struct dlinfo_external *add_external_dlinfo(struct ulinker_external_dlinf
 {
     struct dlinfo_external *last_dlext = NULL;
     
-    pthread_mutex_lock(&g_external_dlinfos_mtx);
+    LOCK(&g_external_dlinfos_mtx);
 
     for (struct dlinfo_external *dlext = g_external_dlinfos; dlext; dlext = (struct dlinfo_external *)dlext->dlext_base.dl_next) {
         if (0 == strncmp(dlext->dlext_base.dl_name, args->ue_name, DLINFO_NAME_LEN)) {
-            pthread_mutex_unlock(&g_external_dlinfos_mtx);
+            UNLOCK(&g_external_dlinfos_mtx);
             return dlext;
         }
         last_dlext = dlext;
@@ -4868,7 +4874,7 @@ static struct dlinfo_external *add_external_dlinfo(struct ulinker_external_dlinf
 
     struct dlinfo_external *dlext = uo.uo_malloc(args->ue_private, sizeof(struct dlinfo_external));
     if (!dlext) {
-        pthread_mutex_unlock(&g_external_dlinfos_mtx);
+        UNLOCK(&g_external_dlinfos_mtx);
         return NULL;
     }
 
@@ -4885,7 +4891,7 @@ static struct dlinfo_external *add_external_dlinfo(struct ulinker_external_dlinf
     else
         g_external_dlinfos = dlext;
 
-    pthread_mutex_unlock(&g_external_dlinfos_mtx);
+    UNLOCK(&g_external_dlinfos_mtx);
 
     return dlext;
 }
@@ -4896,6 +4902,10 @@ int ulinker_setopt(int opt, void *val)
 {
     if (opt == ULINKER_OPS) {
         memcpy(&uo, val, sizeof(uo));
+        if (!uo.uo_mutex_lock || !uo.uo_mutex_unlock) {
+            uo.uo_mutex_lock = pthread_mutex_lock;
+            uo.uo_mutex_unlock = pthread_mutex_unlock;
+        }
         return 0;
     }
     if (opt == ULINKER_PRINT_CB) {

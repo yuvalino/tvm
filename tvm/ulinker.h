@@ -1,4 +1,5 @@
 #pragma once
+#include <pthread.h>
 #include <dlfcn.h>
 #include <stddef.h>
 #include <sys/types.h>
@@ -44,6 +45,11 @@ struct ulinker_ops {
     // for the system libraries an image depends on
     void *(*uo_dlopen)(void *, const char *);
     int   (*uo_dlclose)(void *, void *);
+
+    // the linker's own locks (global, so no private argument); NULL is
+    // pthread_mutex_lock/unlock
+    int   (*uo_mutex_lock)(pthread_mutex_t *);
+    int   (*uo_mutex_unlock)(pthread_mutex_t *);
 };
 
 struct ulinker_external_dlinfo_args {
